@@ -46,13 +46,13 @@ def _prune_old_runs(
 
 def _default_workspace_llm(workspace: Path) -> Any:
     """Resolve the active workspace LLM using the sidecar's configured route."""
-    from chats import _resolve_model_kwargs
+    from chats import _apply_openai_compat_guard, _resolve_model_kwargs
     from clawagents.agent import create_claw_agent
 
     settings = load_settings()
     model_kwargs = _resolve_model_kwargs(None, settings)
     agent = create_claw_agent(workspace=str(workspace), **model_kwargs)
-    return agent.llm
+    return _apply_openai_compat_guard(agent.llm)
 
 
 class HarnessOptimizerManager:

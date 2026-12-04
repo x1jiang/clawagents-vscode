@@ -189,3 +189,35 @@ test("GPT-6.1 Terra catalog, reasoning, Responses routing, context, and price co
   assert.equal(pricing.estimateCostUsd(id, 100000, 10000, undefined, "bedrock"), null);
   assert.equal(pricing.estimateCostUsd("openai." + id, 100000, 10000), null);
 });
+
+test("GPT-6.2 Astra, Sol, and Healthcare models support reasoning, Responses routing, context, and pricing", () => {
+  for (const id of ["gpt-6.2-astra", "gpt-6.2-astra-healthcare", "gpt-6.2-sol", "gpt-6.2-sol-healthcare"]) {
+    assert(catalog.FALLBACK_PROVIDERS.find(p => p.id === "openai").models.some(m => m.id === id));
+    assert(selection.modelSupportsEffort(id));
+    assert.deepEqual(selection.effortOptionsForModel(id).map(o => o.value), ["low", "medium", "high", "xhigh", "max"]);
+    for (const effort of ["none", "minimal"]) {
+      assert.equal(selection.compatibleEffortForModel(id, effort), "low");
+    }
+    assert.equal(selection.compatibleEffortForModel(id, "max"), "max");
+    assert.equal(context.contextWindowFor(id), 1050000);
+    for (const provider of ["openai", "auto", "profile:openai"]) {
+      assert(selection.modelRequiresResponsesForTools(id, provider));
+      assert.equal(selection.compatibleWireApiForModel(id, provider, "chat_completions"), "responses");
+    }
+    assert.equal(pricing.estimateCostUsd(id, 100000, 10000, undefined, "bedrock"), null);
+    assert.equal(pricing.estimateCostUsd("openai." + id, 100000, 10000), null);
+  }
+  for (const id of ["gpt-6.2-astra", "gpt-6.2-sol"]) {
+    assert.equal(selection.modelSupportsFastMode(id, "openai", ""), true);
+    assert.equal(selection.modelSupportsFastMode(id, "auto", "https://api.openai.com/v1/"), true);
+    assert.equal(selection.modelSupportsFastMode(id, "openai", "https://proxy.example.test/v1"), false);
+  }
+  // GPT-6.2 Astra ($8/$40, $0.40 cached) and Sol ($2/$10, $0.10 cached)
+  assert(Math.abs(pricing.estimateCostUsd("gpt-6.2-astra", 100000, 10000, undefined, "openai", 50000) - .82) < 1e-12);
+  assert(Math.abs(pricing.estimateCostUsd("gpt-6.2-astra-healthcare", 100000, 10000, undefined, "openai", 50000) - .82) < 1e-12);
+  assert(Math.abs(pricing.estimateCostUsd("gpt-6.2-sol", 100000, 10000, undefined, "openai", 50000) - .205) < 1e-12);
+  assert(Math.abs(pricing.estimateCostUsd("gpt-6.2-sol-healthcare", 100000, 10000, undefined, "openai", 50000) - .205) < 1e-12);
+  assert(Math.abs(pricing.estimateCostUsd("gpt-6.2-sol-healthcare", 300000, 10000, undefined, "openai", 100000) - .97) < 1e-12);
+  assert(!selection.modelSupportsEffort("gpt-audio-1.5"));
+  assert(!selection.modelSupportsEffort("gpt-6-audio"));
+});

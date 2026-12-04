@@ -308,10 +308,70 @@ def _title_from_text(text: str) -> str:
     return line or "New chat"
 
 
+def _is_gpt6_reasoning_model(model: str) -> bool:
+    """True for GPT-6+ OpenAI reasoning models (incl. 6.1/6.2 and -healthcare variants)."""
+    bare = (model or "").strip().lower()
+    for prefix in ("openai.", "azure.", "mantle."):
+        if bare.startswith(prefix):
+            bare = bare[len(prefix) :]
+            break
+    if not bare.startswith(("gpt-6-", "gpt-6.")):
+        return False
+    return not any(tok in bare for tok in ("audio", "realtime", "transcribe", "tts", "image"))
+
+
+def _openai_model_rejects_none_effort(model: str) -> bool:
+    """True for GPT-6 models whose minimum accepted reasoning effort is ``low``."""
+    bare = (model or "").strip().lower()
+    for prefix in ("openai.", "azure.", "mantle."):
+        if bare.startswith(prefix):
+            bare = bare[len(prefix) :]
+            break
+    return bool(
+        re.fullmatch(r"gpt-6(?:\.(?:1-sol|2-(?:astra|sol))|-astra|-cyber)(?:[-_].*)?", bare)
+    )
+
+
+def _apply_openai_compat_guard(llm: Any) -> Any:
+    """Guard GPT-6.2+ models against older clawagents wheels that still send temperature.
+
+    Older ``clawagents`` releases (<=6.20.102) enumerate individual GPT-6 IDs in
+    ``openai_model_rejects_temperature`` and omit ``gpt-6.2-*`` (including
+    ``-healthcare`` variants), which causes OpenAI to return HTTP 400
+    ``Unsupported parameter: 'temperature' is not supported with this model.``
+    Clearing ``_temperature`` on the provider instance makes ``_with_temperature``
+    omit the field without waiting for a core package upgrade.
+    """
+    if llm is None:
+        return llm
+    model = str(getattr(llm, "model", "") or "").strip()
+    if not _is_gpt6_reasoning_model(model):
+        return llm
+    already_handled = False
+    try:
+        from clawagents.providers.llm import openai_model_rejects_temperature
+
+        already_handled = bool(openai_model_rejects_temperature(model))
+    except Exception:  # noqa: BLE001
+        already_handled = False
+    if not already_handled and hasattr(llm, "_temperature"):
+        llm._temperature = None
+    effort = getattr(llm, "_reasoning_effort", None)
+    if effort in ("none", "minimal") and _openai_model_rejects_none_effort(model):
+        llm._reasoning_effort = "low"
+    max_tokens = getattr(llm, "_max_tokens", None)
+    if isinstance(max_tokens, int) and max_tokens > 128_000 and not already_handled:
+        llm._max_tokens = 128_000
+    return llm
+
+
 def _requires_responses_for_tools(model: str, provider: str) -> bool:
-    """Direct OpenAI GPT-6.1 Sol / GPT-6 Astra coding chats use tools via Responses."""
+    """Direct OpenAI GPT-6.2 Astra/Sol, GPT-6.1 Sol/Terra, and GPT-6 Astra use tools via Responses."""
     return provider.strip().lower() in {"auto", "openai", "profile:openai"} and bool(
-        re.fullmatch(r"gpt-6(?:\.1-(?:sol|terra)|-astra)(?:[-_].*)?", model.strip().lower())
+        re.fullmatch(
+            r"gpt-6(?:\.(?:1-(?:sol|terra)|2-(?:astra|sol))|-astra)(?:[-_].*)?",
+            model.strip().lower(),
+        )
     )
 
 
@@ -322,7 +382,7 @@ def _supports_direct_openai_fast(model: str, provider: str, base_url: str = "") 
     if endpoint and endpoint != "https://api.openai.com/v1":
         return False
     return bool(re.fullmatch(
-        r"(?:gpt-6-(?:astra|sol|luna)|gpt-6\.1-(?:sol|terra)|gpt-5\.6(?:-(?:sol|terra|luna))?)"
+        r"(?:gpt-6-(?:astra|sol|luna)|gpt-6\.1-(?:sol|terra)|gpt-6\.2-(?:astra|sol)|gpt-5\.6(?:-(?:sol|terra|luna))?)"
         r"(?:-\d{4}-\d{2}-\d{2})?", model.strip().lower(),
     ))
 
@@ -1663,7 +1723,7 @@ async def compact_chat(chat_id: str) -> dict[str, Any]:
             from clawagents.config.config import load_config
             from clawagents.providers.llm import LLMMessage, create_provider
 
-            provider = create_provider(model, load_config())
+            provider = _apply_openai_compat_guard(create_provider(model, load_config()))
             resp = await provider.chat(
                 messages=[LLMMessage(role="user", content=prompt)],
                 tools=None,
@@ -1999,7 +2059,7 @@ def _resolve_model_kwargs(model: str | None, settings: dict[str, Any]) -> dict[s
                 elif model_l.startswith(("xai.grok", "grok-")):
                     kwargs["wire_api"] = "responses"
                 elif "gpt-oss" not in model_l and any(
-                    t in model_l for t in ("gpt-5.3", "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-6-astra")
+                    t in model_l for t in ("gpt-5.3", "gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-6-astra", "gpt-6.2")
                 ):
                     kwargs["wire_api"] = "responses"
                 else:
@@ -2030,6 +2090,11 @@ def _resolve_model_kwargs(model: str | None, settings: dict[str, Any]) -> dict[s
             kwargs["api_key"] = "openai"
 
     effort = str(settings.get("reasoning_effort") or "").strip()
+    if effort.lower() in ("none", "minimal") and re.fullmatch(
+        r"gpt-6(?:\.(?:1-sol|2-(?:astra|sol))|-astra|-cyber)(?:[-_].*)?",
+        str(effective_model or "").strip().lower(),
+    ):
+        effort = "low"
     if effort:
         kwargs["reasoning_effort"] = effort
     wire = str(settings.get("wire_api") or settings.get("openai_wire_api") or "").strip()
@@ -2037,9 +2102,19 @@ def _resolve_model_kwargs(model: str | None, settings: dict[str, Any]) -> dict[s
         wire = "responses"
     if wire:
         kwargs["wire_api"] = wire
-    kwargs["fast_mode"] = settings.get("fast_mode") is True and _supports_direct_fast_mode(
+    fast_requested = settings.get("fast_mode") is True and _supports_direct_fast_mode(
         str(effective_model or ""), provider, str(settings.get("base_url") or "")
     )
+    if fast_requested and _supports_direct_openai_fast(
+        str(effective_model or ""), provider, str(settings.get("base_url") or "")
+    ):
+        try:
+            from clawagents.providers.llm import supports_openai_fast_mode
+
+            fast_requested = bool(supports_openai_fast_mode(str(effective_model or "")))
+        except Exception:  # noqa: BLE001
+            pass
+    kwargs["fast_mode"] = fast_requested
     if "ssl_verify" in settings:
         kwargs["ssl_verify"] = bool(settings.get("ssl_verify"))
     return kwargs
@@ -2786,6 +2861,7 @@ async def run_chat_turn(
         agent = create_claw_agent(
             **{k: v for k, v in kwargs.items() if k in allowed}
         )
+        _apply_openai_compat_guard(getattr(agent, "llm", None))
         # The engine's built-in hook still understands the legacy workspace
         # file. Wrap it so this conversation's selected scope wins on every
         # LLM round (including after compaction). append_pinned_context also

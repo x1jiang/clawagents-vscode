@@ -4,6 +4,10 @@ import providers
 import pricing
 
 @pytest.mark.parametrize("model,rates", [
+    ("gpt-6.2-astra", (8, 40, .4, 10)),
+    ("gpt-6.2-sol", (2, 10, .1, 2.5)),
+    ("gpt-6.2-astra-healthcare", (8, 40, .4, 10)),
+    ("gpt-6.2-sol-healthcare", (2, 10, .1, 2.5)),
     ("gpt-6.1-sol", (2, 10, .1, 2.5)),
     ("gpt-6.1-terra", (1, 5, .05, 1.25)),
     ("gpt-6-sol", (2, 10, .2, 2.5)),

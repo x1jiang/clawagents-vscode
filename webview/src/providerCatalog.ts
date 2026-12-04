@@ -71,6 +71,10 @@ export const FALLBACK_PROVIDERS: Provider[] = [
     name: "OpenAI",
     models: [
       { id: PREFERRED_OPENAI_MODEL, label: "GPT-6.1 Terra" },
+      { id: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+      { id: "gpt-6.2-astra-healthcare", label: "GPT-6.2 Astra Healthcare" },
+      { id: "gpt-6.2-sol-healthcare", label: "GPT-6.2 Sol Healthcare" },
       { id: "gpt-6-astra", label: "GPT-6 Astra" },
       { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
       { id: "gpt-5.6-terra", label: "GPT-5.6 Terra" },
@@ -228,7 +232,7 @@ export function isMantleOpenAIResponsesModel(id: string): boolean {
     .toLowerCase();
   if (m.startsWith("openai.")) m = m.slice("openai.".length);
   if (!m || m.includes("gpt-oss")) return false;
-  return /gpt-5\.[3456]|gpt-6-astra/.test(m);
+  return /gpt-5\.[3456]|gpt-6-astra|gpt-6\.2/.test(m);
 }
 
 /** xAI Grok on Mantle — must use ``…/openai/v1``, not plain ``…/v1``. */

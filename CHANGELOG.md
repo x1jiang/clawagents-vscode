@@ -1,3 +1,7 @@
+# 1.0.218
+
+- **OpenAI GPT-6.2 & Healthcare model support (`gpt-6.2-astra`, `gpt-6.2-astra-healthcare`, `gpt-6.2-sol`, `gpt-6.2-sol-healthcare`, `gpt-6.1-sol-healthcare`):** fix HTTP 400 `Unsupported parameter: 'temperature' is not supported with this model` by routing GPT-6.2 models through the Responses API, clamping `none`/`minimal` reasoning effort to `low`, enabling effort controls (`Light`/`Medium`/`High`/`Extra High`/`Max`), adding direct OpenAI Fast mode for `gpt-6.2-astra` and `gpt-6.2-sol`, adding curated catalog entries, `1,050,000` context windows, and pricing (`$8/$40` Astra, `$2/$10` Sol, 272K long-context cliff), plus a sidecar compatibility guard for older `clawagents` wheels and bumping the required Python core floor to **6.20.103**.
+
 # 1.0.217
 
 - Fix a blank Settings or Diagnostics view in remote VS Code sessions by bundling the panels with the webview entry (PR #43).
