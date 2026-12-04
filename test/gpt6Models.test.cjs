@@ -220,4 +220,13 @@ test("GPT-6.2 Astra, Sol, and Healthcare models support reasoning, Responses rou
   assert(Math.abs(pricing.estimateCostUsd("gpt-6.2-sol-healthcare", 300000, 10000, undefined, "openai", 100000) - .97) < 1e-12);
   assert(!selection.modelSupportsEffort("gpt-audio-1.5"));
   assert(!selection.modelSupportsEffort("gpt-6-audio"));
+  assert(!selection.modelSupportsEffort("gpt-6.2-tts"));
+  // Future GPT-6.3+ reasoning models align effort options (no none, with max) and Responses routing.
+  assert(selection.modelSupportsEffort("gpt-6.3-astra"));
+  assert.deepEqual(selection.effortOptionsForModel("gpt-6.3-astra").map(o => o.value), ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(selection.compatibleEffortForModel("gpt-6.3-astra", "none"), "low");
+  assert(selection.modelRequiresResponsesForTools("gpt-6.3-astra", "openai"));
+  // Delimiter-bounded media token checks must not false-negative on substrings.
+  assert(selection.modelSupportsEffort("gpt-6-watts"));
+  assert(selection.modelSupportsEffort("gpt-6.2-pilgrimage"));
 });

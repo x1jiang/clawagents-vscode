@@ -308,28 +308,34 @@ def _title_from_text(text: str) -> str:
     return line or "New chat"
 
 
-def _is_gpt6_reasoning_model(model: str) -> bool:
-    """True for GPT-6+ OpenAI reasoning models (incl. 6.1/6.2 and -healthcare variants)."""
+_GPT6_MEDIA_TOKENS: frozenset[str] = frozenset(
+    {"audio", "realtime", "transcribe", "tts", "image"}
+)
+
+
+def _bare_gpt6_model(model: str) -> str:
     bare = (model or "").strip().lower()
     for prefix in ("openai.", "azure.", "mantle."):
         if bare.startswith(prefix):
             bare = bare[len(prefix) :]
             break
+    return bare
+
+
+def _is_gpt6_reasoning_model(model: str) -> bool:
+    """True for GPT-6+ OpenAI reasoning models (incl. 6.1/6.2 and -healthcare variants)."""
+    bare = _bare_gpt6_model(model)
     if not bare.startswith(("gpt-6-", "gpt-6.")):
         return False
-    return not any(tok in bare for tok in ("audio", "realtime", "transcribe", "tts", "image"))
+    return set(re.split(r"[-_./]", bare)).isdisjoint(_GPT6_MEDIA_TOKENS)
 
 
 def _openai_model_rejects_none_effort(model: str) -> bool:
-    """True for GPT-6 models whose minimum accepted reasoning effort is ``low``."""
-    bare = (model or "").strip().lower()
-    for prefix in ("openai.", "azure.", "mantle."):
-        if bare.startswith(prefix):
-            bare = bare[len(prefix) :]
-            break
-    return bool(
-        re.fullmatch(r"gpt-6(?:\.(?:1-sol|2-(?:astra|sol))|-astra|-cyber)(?:[-_].*)?", bare)
-    )
+    """True for GPT-6+ reasoning models whose minimum accepted reasoning effort is ``low``."""
+    bare = _bare_gpt6_model(model)
+    if not _is_gpt6_reasoning_model(bare):
+        return False
+    return not bare.startswith(("gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra"))
 
 
 def _apply_openai_compat_guard(llm: Any) -> Any:
@@ -339,8 +345,9 @@ def _apply_openai_compat_guard(llm: Any) -> Any:
     ``openai_model_rejects_temperature`` and omit ``gpt-6.2-*`` (including
     ``-healthcare`` variants), which causes OpenAI to return HTTP 400
     ``Unsupported parameter: 'temperature' is not supported with this model.``
-    Clearing ``_temperature`` on the provider instance makes ``_with_temperature``
-    omit the field without waiting for a core package upgrade.
+    Clearing ``_temperature`` on the provider instance — and resetting it before
+    each ``chat()`` call so empty-response retry bumps cannot re-introduce it —
+    makes ``_with_temperature`` omit the field without waiting for a core upgrade.
     """
     if llm is None:
         return llm
@@ -352,10 +359,22 @@ def _apply_openai_compat_guard(llm: Any) -> Any:
         from clawagents.providers.llm import openai_model_rejects_temperature
 
         already_handled = bool(openai_model_rejects_temperature(model))
-    except Exception:  # noqa: BLE001
+    except (ImportError, AttributeError):
         already_handled = False
     if not already_handled and hasattr(llm, "_temperature"):
         llm._temperature = None
+        orig_chat = getattr(llm, "chat", None)
+        if callable(orig_chat) and not getattr(orig_chat, "_claw_temp_guarded", False):
+            if inspect.iscoroutinefunction(orig_chat):
+                async def _guarded_chat(*args: Any, **kwargs: Any) -> Any:
+                    llm._temperature = None
+                    return await orig_chat(*args, **kwargs)
+            else:
+                def _guarded_chat(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+                    llm._temperature = None
+                    return orig_chat(*args, **kwargs)
+            _guarded_chat._claw_temp_guarded = True  # type: ignore[attr-defined]
+            llm.chat = _guarded_chat
     effort = getattr(llm, "_reasoning_effort", None)
     if effort in ("none", "minimal") and _openai_model_rejects_none_effort(model):
         llm._reasoning_effort = "low"
@@ -366,13 +385,13 @@ def _apply_openai_compat_guard(llm: Any) -> Any:
 
 
 def _requires_responses_for_tools(model: str, provider: str) -> bool:
-    """Direct OpenAI GPT-6.2 Astra/Sol, GPT-6.1 Sol/Terra, and GPT-6 Astra use tools via Responses."""
-    return provider.strip().lower() in {"auto", "openai", "profile:openai"} and bool(
-        re.fullmatch(
-            r"gpt-6(?:\.(?:1-(?:sol|terra)|2-(?:astra|sol))|-astra)(?:[-_].*)?",
-            model.strip().lower(),
-        )
-    )
+    """Direct OpenAI GPT-6.2+ Astra/Sol, GPT-6.1 Sol/Terra, and GPT-6 Astra use tools via Responses."""
+    if provider.strip().lower() not in {"auto", "openai", "profile:openai"}:
+        return False
+    raw = model.strip().lower()
+    if raw.startswith(("openai.", "azure.", "mantle.")):
+        return False
+    return _is_gpt6_reasoning_model(raw) and not raw.startswith(("gpt-6-sol", "gpt-6-luna"))
 
 
 def _supports_direct_openai_fast(model: str, provider: str, base_url: str = "") -> bool:
@@ -2090,9 +2109,8 @@ def _resolve_model_kwargs(model: str | None, settings: dict[str, Any]) -> dict[s
             kwargs["api_key"] = "openai"
 
     effort = str(settings.get("reasoning_effort") or "").strip()
-    if effort.lower() in ("none", "minimal") and re.fullmatch(
-        r"gpt-6(?:\.(?:1-sol|2-(?:astra|sol))|-astra|-cyber)(?:[-_].*)?",
-        str(effective_model or "").strip().lower(),
+    if effort.lower() in ("none", "minimal") and _openai_model_rejects_none_effort(
+        str(effective_model or "")
     ):
         effort = "low"
     if effort:
@@ -2112,7 +2130,7 @@ def _resolve_model_kwargs(model: str | None, settings: dict[str, Any]) -> dict[s
             from clawagents.providers.llm import supports_openai_fast_mode
 
             fast_requested = bool(supports_openai_fast_mode(str(effective_model or "")))
-        except Exception:  # noqa: BLE001
+        except (ImportError, AttributeError):
             pass
     kwargs["fast_mode"] = fast_requested
     if "ssl_verify" in settings:

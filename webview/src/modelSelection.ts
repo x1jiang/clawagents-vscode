@@ -22,10 +22,19 @@ export function modelSupportsFastMode(model: string, provider: string, baseUrl: 
   return false;
 }
 
-/** ClawAgents chats call tools, which GPT-6.2 Astra/Sol, GPT-6.1 Sol/Terra, and GPT-6 Astra support only in Responses. */
+const GPT6_MEDIA_TOKENS = new Set(["audio", "realtime", "transcribe", "tts", "image"]);
+
+function isGpt6ReasoningModel(normalizedModel: string): boolean {
+  if (!/^gpt-6[.-]/.test(normalizedModel)) return false;
+  return !normalizedModel.split(/[-_./]/).some((tok) => GPT6_MEDIA_TOKENS.has(tok));
+}
+
+/** ClawAgents chats call tools, which GPT-6.2+ Astra/Sol, GPT-6.1 Sol/Terra, and GPT-6 Astra support only in Responses. */
 export function modelRequiresResponsesForTools(model: string, provider: string): boolean {
-  return ["auto", "openai", "profile:openai"].includes(provider.trim().toLowerCase())
-    && /^gpt-6(?:\.(?:1-(?:sol|terra)|2-(?:astra|sol))|-astra)(?:$|[-_])/.test(model.trim().toLowerCase());
+  if (!["auto", "openai", "profile:openai"].includes(provider.trim().toLowerCase())) return false;
+  const raw = model.trim().toLowerCase();
+  if (/^(?:openai|azure|mantle)\./.test(raw)) return false;
+  return isGpt6ReasoningModel(raw) && !/^gpt-6-(?:sol|luna)(?:$|[-_])/.test(raw);
 }
 
 export function compatibleWireApiForModel(model: string, provider: string, wireApi: string): string {
@@ -36,10 +45,10 @@ export function compatibleWireApiForModel(model: string, provider: string, wireA
 /** Model-specific reasoning controls shared by Settings and the thread picker. */
 export function modelSupportsEffort(model: string): boolean {
   const m = normalizeModelId(model);
-  if (/^gpt-6[.-]/.test(m) && !/(audio|realtime|transcribe|tts|image)/.test(m)) {
+  if (isGpt6ReasoningModel(m)) {
     return true;
   }
-  return /^(grok|gemini-3\.8|gemini-4|claude-(?:fable|mythos)-5|claude-opus-5|claude-sonnet-5|claude-haiku-5|o1|o3|o4|gpt-5\.5|gpt-5\.6|gpt-6\.1-(?:sol|terra)|gpt-6-(astra|sol|luna))/.test(m)
+  return /^(grok|gemini-3\.8|gemini-4|claude-(?:fable|mythos)-5|claude-opus-5|claude-sonnet-5|claude-haiku-5|o1|o3|o4|gpt-5\.5|gpt-5\.6)/.test(m)
     || m === "gpt-5" || m.startsWith("gpt-5-");
 }
 
@@ -57,7 +66,10 @@ export function effortOptionsForModel(model: string) {
   if (m.startsWith("gemini-3.8") || m.startsWith("gemini-4")) return EFFORT_OPTIONS.filter(o => ["low", "medium", "high"].includes(o.value));
   if (m.startsWith("grok")) return EFFORT_OPTIONS.filter(o => o.value !== "none");
   if (/^(gpt-6-(sol|luna)|gpt-6\.1-terra)/.test(m)) return [...EFFORT_OPTIONS, { value: "max", label: "Max" }];
-  if (/^(gpt-6\.2-(?:astra|sol)|gpt-6\.1-(?:sol|terra)|gpt-6-(?:astra|cyber)|claude-(?:fable|mythos)-5|claude-opus-5|claude-sonnet-5|claude-haiku-5)/.test(m)) {
+  if (
+    isGpt6ReasoningModel(m)
+    || /^(claude-(?:fable|mythos)-5|claude-opus-5|claude-sonnet-5|claude-haiku-5)/.test(m)
+  ) {
     return [...EFFORT_OPTIONS.filter((option) => option.value !== "none"),
       { value: "max", label: "Max" }];
   }

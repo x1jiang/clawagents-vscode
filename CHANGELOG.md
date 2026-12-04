@@ -1,3 +1,7 @@
+# 1.0.219
+
+- **GPT-6+ review hardening (`python/chats.py`, `webview/src/modelSelection.ts`):** guard per-turn `chat()` calls on older `clawagents<=6.20.102` wheels so empty-response retry temperature bumps cannot re-introduce `temperature`; share `_openai_model_rejects_none_effort()` (with vendor-prefix stripping) in `_resolve_model_kwargs()`; align future `gpt-6.3+` reasoning models for Responses tool routing and effort options (`Light`/`Medium`/`High`/`Extra High`/`Max`, removing the unreachable `gpt-6.1-terra` branch); switch media-token exclusions to delimiter-bounded matching; narrow lazy-import exception handlers to `(ImportError, AttributeError)`; and bump the required Python core floor to **6.20.104**.
+
 # 1.0.218
 
 - **OpenAI GPT-6.2 & Healthcare model support (`gpt-6.2-astra`, `gpt-6.2-astra-healthcare`, `gpt-6.2-sol`, `gpt-6.2-sol-healthcare`, `gpt-6.1-sol-healthcare`):** fix HTTP 400 `Unsupported parameter: 'temperature' is not supported with this model` by routing GPT-6.2 models through the Responses API, clamping `none`/`minimal` reasoning effort to `low`, enabling effort controls (`Light`/`Medium`/`High`/`Extra High`/`Max`), adding direct OpenAI Fast mode for `gpt-6.2-astra` and `gpt-6.2-sol`, adding curated catalog entries, `1,050,000` context windows, and pricing (`$8/$40` Astra, `$2/$10` Sol, 272K long-context cliff), plus a sidecar compatibility guard for older `clawagents` wheels and bumping the required Python core floor to **6.20.103**.

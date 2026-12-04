@@ -1,8 +1,8 @@
 # Publishing ClawAgents for VS Code
 
 - **Publisher:** `clawagents`
-- **Current version:** `1.0.218`
-- **Required Python core:** `clawagents>=6.20.103,<7`
+- **Current version:** `1.0.219`
+- **Required Python core:** `clawagents>=6.20.104,<7`
 - **Release history:** See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/x1jiang/clawagents-vscode/releases).
 
 ## Release Checklist
