@@ -133,18 +133,8 @@ def test_compact_rejects_growth(tmp_path, monkeypatch):
         async def chat(self, **_kwargs):
             return _Resp()
 
-    import types
-
-    fake_llm = types.SimpleNamespace(
-        LLMMessage=lambda **kw: types.SimpleNamespace(**kw),
-        create_provider=lambda *_a, **_k: _Prov(),
-    )
-    fake_cfg = types.SimpleNamespace(load_config=lambda: {})
-
-    import sys
-
-    monkeypatch.setitem(sys.modules, "clawagents.config.config", fake_cfg)
-    monkeypatch.setitem(sys.modules, "clawagents.providers.llm", fake_llm)
+    monkeypatch.setattr(chats, "_compact_provider", lambda *_: _Prov())
+    monkeypatch.setattr(chats, "get_chat_meta", lambda _: None)
 
     res = asyncio.run(chats.compact_chat("c4"))
     assert res["compacted"] is False
@@ -210,3 +200,56 @@ def test_unlock_chat_scrubs_lock_directives_and_invariants(tmp_path, monkeypatch
     assert "STOP retrying" not in after[1]["content"]
     assert "fresh, unlocked tool budget" in after[2]["content"]
     assert "Tool execution is NOT locked across turns" in after[3]["content"]
+
+def test_compact_uses_thread_route_and_preserves_concurrent_messages(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+
+    mem = tmp_path / "c5.jsonl"
+    _write_session(mem, [{"role": "user", "content": "message " * 100} for _ in range(20)])
+    original = mem.read_text()
+    route = {"provider": "anthropic", "model": "claude-opus-5-5", "fast_mode": True}
+    monkeypatch.setattr(chats, "SESSIONS_MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(chats, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(chats, "get_chat_meta", lambda _: {"model_route": route})
+    monkeypatch.setattr(chats, "load_settings", lambda: {"provider": "openai", "model": "gpt-4o"})
+    monkeypatch.setattr(chats, "get_chat", lambda _: {"id": "c5"})
+    monkeypatch.setattr(chats, "patch_chat", lambda *a, **kw: None)
+    monkeypatch.setattr("spawn_secrets.resolve_api_key", lambda *a: "test")
+    sent = {}
+    appended = json.dumps({"role": "user", "content": "new message"}) + "\n"
+
+    async def summarize(**kwargs):
+        with mem.open("a") as stream:
+            stream.write(appended)
+        return SimpleNamespace(content="short summary", prompt_tokens=1000, tokens_used=1050)
+
+    def resolve(**kwargs):
+        sent.update(kwargs)
+        return SimpleNamespace(chat=summarize, _fast_mode=kwargs["fast_mode"])
+
+    monkeypatch.setattr("clawagents.agent._resolve_model", resolve)
+    result = asyncio.run(chats.compact_chat("c5"))
+    assert sent["model"] == "claude-opus-5-5"
+    assert sent["fast_mode"] is True and sent["streaming"] is False
+    assert not result["compacted"] and "changed" in result["reason"]
+    assert mem.read_text() == original + appended
+    assert result["usage"]["completion_tokens"] == 50
+    assert result["compact_cost_usd"] == pytest.approx(.010)
+
+
+def test_compact_untrusted_endpoint_keeps_history(tmp_path, monkeypatch):
+    mem = tmp_path / "c6.jsonl"
+    _write_session(mem, [{"role": "user", "content": "message " * 100} for _ in range(20)])
+    original = mem.read_bytes()
+    monkeypatch.setattr(chats, "SESSIONS_MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(chats, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(chats, "get_chat_meta", lambda _: None)
+    monkeypatch.setattr(chats, "load_settings", lambda: {
+        "provider": "openai", "model": "gpt-4o", "base_url": "https://example.invalid/v1",
+    })
+    calls = []
+    monkeypatch.setattr("clawagents.agent._resolve_model", lambda **kw: calls.append(kw))
+    result = asyncio.run(chats.compact_chat("c6"))
+    assert not result["compacted"] and not calls
+    assert mem.read_bytes() == original

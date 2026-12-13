@@ -1391,6 +1391,8 @@ def create_app() -> FastAPI:
             return denied
         from chats import compact_chat
 
+        if _is_chat_running(chat_id):
+            return JSONResponse({"error": "Wait for the current turn before compacting."}, status_code=409)
         return await compact_chat(chat_id)
 
     @app.post("/chats/{chat_id}/unlock")
@@ -1534,7 +1536,7 @@ def create_app() -> FastAPI:
         # ?all=1 restores the previous full-log behaviour for tooling.
         qs = request.query_params
         if qs.get("all") in ("1", "true", "yes"):
-            events = read_ui_events(chat_id)
+            events = await asyncio.to_thread(read_ui_events, chat_id)
             return {
                 **meta,
                 "running": running,
@@ -1558,7 +1560,9 @@ def create_app() -> FastAPI:
             around = int(around_raw) if around_raw is not None else None
         except ValueError:
             around = None
-        page = read_ui_events_page(chat_id, tail=tail, before=before, around=around)
+        page = await asyncio.to_thread(
+            read_ui_events_page, chat_id, tail=tail, before=before, around=around
+        )
         return {
             **meta,
             "running": running,
@@ -1575,7 +1579,7 @@ def create_app() -> FastAPI:
             return denied
         if not get_chat(chat_id):
             return JSONResponse({"error": "not found"}, status_code=404)
-        return {"entries": list_user_event_index(chat_id)}
+        return {"entries": await asyncio.to_thread(list_user_event_index, chat_id)}
 
     @app.patch("/chats/{chat_id}")
     async def chats_patch(chat_id: str, body: PatchChatBody, request: Request):

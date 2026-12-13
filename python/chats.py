@@ -9,8 +9,12 @@ import os
 import re
 import shutil
 import uuid
+from collections import OrderedDict, deque
+from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
-from typing import Any, Callable
+from threading import Lock
+from typing import Any, BinaryIO, Callable
 
 from caveman_prompt import CAVEMAN_INSTRUCTION
 from grants import GrantStore
@@ -21,6 +25,7 @@ from paths import (
     SESSIONS_MEMORY_DIR,
     WORKSPACE,
     atomic_write_json,
+    atomic_write_text,
     chat_meta_path,
     chat_ui_log_path,
     ensure_dirs,
@@ -651,7 +656,7 @@ def get_chat_meta(chat_id: str) -> dict[str, Any] | None:
 
     This deliberately avoids ``read_ui_events_page``: callers that only need
     to know whether a conversation is blank should not scan and parse its
-    entire JSONL transcript (twice) just to request ``tail=1``.
+    entire JSONL transcript just to request ``tail=1``.
     """
     try:
         meta_path = chat_meta_path(chat_id)
@@ -704,6 +709,12 @@ def _ensure_session_cost(meta: dict[str, Any]) -> dict[str, Any]:
         created = int(usage.get("cache_creation_tokens") or 0)
         prompt_n += p
         completion_n += c
+        # Prefer per-request estimates recorded at the time. Repricing the
+        # cumulative prompt would overcharge runs crossing a context threshold.
+        recorded = usage.get("run_cost_usd")
+        if isinstance(recorded, (float, int)) and recorded >= 0:
+            cost += recorded
+            continue
         run = estimate_usd(
             str(usage.get("model") or model_id),
             prompt_tokens=p,
@@ -711,6 +722,7 @@ def _ensure_session_cost(meta: dict[str, Any]) -> dict[str, Any]:
             cached_input_tokens=cached,
             cache_creation_tokens=created,
             provider=str(usage.get("provider") or provider_id),
+            fast_mode=usage.get("fast_mode") is True,
         )
         if run:
             cost += float(run)
@@ -1033,6 +1045,19 @@ def append_ui_event(chat_id: str, event: dict[str, Any]) -> float:
     return timestamp
 
 
+def _log_events(stream: BinaryIO) -> Iterator[dict[str, Any]]:
+    """Use one definition of a valid event for restore, indexing and navigation."""
+    decode = json.JSONDecoder().decode
+    for line in stream:
+        try:
+            event = decode(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            # A partial write or corrupt line must not shift jump targets.
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
 def read_ui_events(
     chat_id: str,
     *,
@@ -1040,62 +1065,75 @@ def read_ui_events(
     limit: int | None = None,
     tail: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Load UI log events, optionally windowed.
-
-    ``tail=N`` returns the last N events (preferred for chat restore).
-    ``offset``/``limit`` page from the start (0-based). Without windowing,
-    returns the full log (used by truncate/regenerate).
-    """
+    """Load all events, a bounded tail, or a slice from the start."""
     try:
-        path = chat_ui_log_path(chat_id)
-    except ValueError:
+        with chat_ui_log_path(chat_id).open("rb") as stream:
+            events = _log_events(stream)
+            if tail is not None and tail >= 0:
+                return list(deque(events, maxlen=tail)) if tail else []
+            start = max(0, int(offset or 0))
+            stop = None if limit is None else start + max(0, int(limit))
+            return list(islice(events, start, stop))
+    except (OSError, ValueError):
         return []
-    if not path.exists():
-        return []
-    events: list[dict[str, Any]] = []
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
-    except OSError:
-        return []
-    if tail is not None and tail >= 0:
-        return events[-tail:] if tail else []
-    if offset is not None or limit is not None:
-        start = max(0, int(offset or 0))
-        if limit is None:
-            return events[start:]
-        end = start + max(0, int(limit))
-        return events[start:end]
-    return events
-
-
-def count_ui_events(chat_id: str) -> int:
-    """Count JSONL lines without building the event list."""
-    try:
-        path = chat_ui_log_path(chat_id)
-    except ValueError:
-        return 0
-    if not path.exists():
-        return 0
-    n = 0
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    n += 1
-    except OSError:
-        return 0
-    return n
 
 
 DEFAULT_UI_EVENTS_TAIL = 400
+_INDEX_STRIDE = 128
+# Cache only byte offsets, never transcript content. Key by open file identity
+# and revision so append, truncate and atomic replacement invalidate the index.
+_PAGE_INDEX: OrderedDict[Path, tuple[os.stat_result, int, list[int]]] = OrderedDict()
+_PAGE_LOCK = Lock()
+
+
+def _log_revision(stat: os.stat_result) -> tuple[int, ...]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _read_page(stream: BinaryIO, path: Path, size: int, end: int | None) -> tuple[int, list[dict[str, Any]]]:
+    stat = os.fstat(stream.fileno())
+    with _PAGE_LOCK:
+        cached = _PAGE_INDEX.get(path)
+        if cached and _log_revision(cached[0]) == _log_revision(stat):
+            _PAGE_INDEX.move_to_end(path)
+        else:
+            cached = None
+    if cached:
+        _, total, offsets = cached
+        stop = total if end is None else min(end, total)
+        start = max(0, stop - size)
+        block, skip = divmod(start, _INDEX_STRIDE)
+        stream.seek(offsets[block])
+        return total, list(islice(_log_events(stream), skip, skip + stop - start))
+
+    # First page after a write: count and retain the requested window in one
+    # pass. Future requests seek to within one block of their first event.
+    offsets = [0]
+    page: deque[dict[str, Any]] = deque(maxlen=size)
+    total = 0
+    for event in _log_events(stream):
+        if end is None or total < end:
+            page.append(event)
+        total += 1
+        if total % _INDEX_STRIDE == 0:
+            offsets.append(stream.tell())
+    if _log_revision(os.fstat(stream.fileno())) == _log_revision(stat):
+        with _PAGE_LOCK:
+            _PAGE_INDEX[path] = (stat, total, offsets)
+            _PAGE_INDEX.move_to_end(path)
+            if len(_PAGE_INDEX) > 16:
+                _PAGE_INDEX.popitem(last=False)
+    return total, list(page)
+
+
+def count_ui_events(chat_id: str) -> int:
+    """Count valid events using the same index as the transcript."""
+    try:
+        path = chat_ui_log_path(chat_id)
+        with path.open("rb") as stream:
+            return _read_page(stream, path, 0, 0)[0]
+    except (OSError, ValueError):
+        return 0
 
 
 def read_ui_events_page(
@@ -1105,73 +1143,29 @@ def read_ui_events_page(
     before: int | None = None,
     around: int | None = None,
 ) -> dict[str, Any]:
-    """Paginated UI log for chat restore / load-older.
-
-    - Default: last ``tail`` events.
-    - ``before``: exclusive end index into the full log (load older page ending
-      just before that index).
-    - ``around``: event position to centre in a page (used by transcript jumps).
-    """
-    total = count_ui_events(chat_id)
-    page_size = max(1, min(int(tail), 2000))
+    """Return the last page, an exclusive before-page or a centred jump."""
+    size = max(1, min(int(tail), 2000))
+    end = None
     if around is not None:
-        center = max(0, min(int(around), max(0, total - 1)))
-        start = max(0, center - page_size // 2)
-        end = min(total, start + page_size)
-        start = max(0, end - page_size)
-        events = read_ui_events(chat_id, offset=start, limit=end - start)
-        return {
-            "events": events,
-            "total": total,
-            "offset": start,
-            "has_more": start > 0,
-        }
-    if before is None:
-        start = max(0, total - page_size)
-        events = read_ui_events(chat_id, offset=start, limit=page_size)
-        return {
-            "events": events,
-            "total": total,
-            "offset": start,
-            "has_more": start > 0,
-        }
-    end = max(0, min(int(before), total))
-    start = max(0, end - page_size)
-    events = read_ui_events(chat_id, offset=start, limit=end - start)
-    return {
-        "events": events,
-        "total": total,
-        "offset": start,
-        "has_more": start > 0,
-    }
+        end = max(0, int(around) - size // 2) + size
+    elif before is not None:
+        end = max(0, int(before))
+    try:
+        path = chat_ui_log_path(chat_id)
+        with path.open("rb") as stream:
+            total, events = _read_page(stream, path, size, end)
+    except (OSError, ValueError):
+        total, events = 0, []
+    start = max(0, (total if end is None else min(total, end)) - size)
+    return {"events": events, "total": total, "offset": start, "has_more": start > 0}
 
 
 def list_user_event_index(chat_id: str, *, preview_chars: int = 180) -> list[dict[str, Any]]:
-    """Return small navigation entries without sending the whole transcript.
-
-    The event position is deliberately the raw JSONL index rather than a
-    user-turn ordinal: it remains valid when assistant/status events are added
-    between prompts and allows the client to request a page around one query.
-    """
-    try:
-        path = chat_ui_log_path(chat_id)
-    except ValueError:
-        return []
-    if not path.exists():
-        return []
+    """Return navigation targets in the same valid-event space as restore."""
     entries: list[dict[str, Any]] = []
     try:
-        with path.open("r", encoding="utf-8") as f:
-            event_index = -1
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                event_index += 1
+        with chat_ui_log_path(chat_id).open("rb") as stream:
+            for event_index, event in enumerate(_log_events(stream)):
                 if event.get("kind") != "user":
                     continue
                 text = " ".join(display_user_text(str(event.get("text") or "")).split())
@@ -1182,7 +1176,7 @@ def list_user_event_index(chat_id: str, *, preview_chars: int = 180) -> list[dic
                     "text": text or "(empty message)",
                     "ts": event.get("ts"),
                 })
-    except OSError:
+    except (OSError, ValueError):
         return []
     return entries
 
@@ -1611,6 +1605,30 @@ def _compact_trim_message(m: dict[str, Any], *, max_content: int) -> dict[str, A
     return out
 
 
+def _compact_provider(model: str, settings: dict[str, Any]) -> Any:
+    """Resolve the thread's provider without starting a second agent or its tools."""
+    from clawagents.agent import _resolve_model
+    from clawagents.provider_profiles import default_profile_for_model, resolve_provider_profile
+    from url_trust import is_trusted_base_url
+
+    base = str(settings.get("base_url") or "").strip()
+    if base and not is_trusted_base_url(base) and not settings.get("trust_custom_base_url"):
+        raise ValueError("The thread endpoint is not trusted")
+    options = _resolve_model_kwargs(model, settings)
+    profile = options.pop("profile", None)
+    if not profile and not options.get("base_url"):
+        profile = default_profile_for_model(model)
+    if profile:
+        resolved = resolve_provider_profile(
+            profile, model=model, api_key=options.get("api_key"), base_url=options.get("base_url"),
+        )
+        options.update(
+            model=resolved.model, provider=resolved.provider, api_key=resolved.api_key,
+            base_url=resolved.base_url, api_version=resolved.api_version,
+        )
+    return _apply_openai_compat_guard(_resolve_model(streaming=False, **options))
+
+
 async def compact_chat(chat_id: str) -> dict[str, Any]:
     """Manually compact session memory so the next turn starts lighter.
 
@@ -1681,7 +1699,8 @@ async def compact_chat(chat_id: str) -> dict[str, Any]:
             )
 
         backup = mem.with_suffix(mem.suffix + f".before-compact-{int(time.time())}")
-        settings = load_settings()
+        meta = get_chat_meta(chat_id) or {}
+        settings = settings_with_model_route(load_settings(), meta.get("model_route"))
         model = (settings.get("model") or MODEL or "").strip()
         prompt = ""
         if can_drop_turns and model and model.lower() not in ("default",):
@@ -1737,28 +1756,25 @@ async def compact_chat(chat_id: str) -> dict[str, Any]:
     model = str(prep["model"])
     prompt = str(prep["prompt"])
     if prompt:
-        # Best-effort LLM summary (desktop-style); fall back to stub on failure.
+        # A failed summary must leave the source history intact.
         try:
-            from clawagents.config.config import load_config
-            from clawagents.providers.llm import LLMMessage, create_provider
+            from clawagents.providers.llm import LLMMessage
 
-            provider = _apply_openai_compat_guard(create_provider(model, load_config()))
+            provider = _compact_provider(model, prep["settings"])
             resp = await provider.chat(
                 messages=[LLMMessage(role="user", content=prompt)],
                 tools=None,
             )
             summary_text = (resp.content or "").strip()
+            prompt_count = _ev_usage_int(resp, "prompt_tokens", "input_tokens")
+            # Core LLMResponse reports total and prompt counts only.
+            output_count = _ev_usage_int(resp, "completion_tokens", "output_tokens")
+            if not output_count:
+                output_count = max(0, _ev_usage_int(resp, "tokens_used") - prompt_count)
             compact_usage = {
-                "prompt_tokens": int(
-                    getattr(resp, "prompt_tokens", 0)
-                    or getattr(resp, "input_tokens", 0)
-                    or 0
-                ),
-                "completion_tokens": int(
-                    getattr(resp, "completion_tokens", 0)
-                    or getattr(resp, "output_tokens", 0)
-                    or 0
-                ),
+                "prompt_tokens": prompt_count,
+                "completion_tokens": output_count,
+                "fast_mode": getattr(provider, "_fast_mode", False) is True,
                 "cached_input_tokens": int(
                     getattr(resp, "cache_read_tokens", 0)
                     or getattr(resp, "cached_input_tokens", 0)
@@ -1828,10 +1844,7 @@ async def compact_chat(chat_id: str) -> dict[str, Any]:
                         compact_usage.get("cache_creation_tokens") or 0
                     ),
                     provider=str(settings.get("provider") or ""),
-                    fast_mode=settings.get("fast_mode") is True and _supports_direct_openai_fast(
-                        str(compact_usage.get("model") or model), str(settings.get("provider") or ""),
-                        str(settings.get("base_url") or ""),
-                    ),
+                    fast_mode=compact_usage.get("fast_mode") is True,
                 )
             except Exception:  # noqa: BLE001
                 return None
@@ -1851,6 +1864,15 @@ async def compact_chat(chat_id: str) -> dict[str, Any]:
                 + int(compact_usage.get("completion_tokens") or 0),
             )
             return cost
+
+        if prompt and not summary_text:
+            return {
+                "compacted": False,
+                "reason": "No summary was returned. Check the thread model and endpoint. History kept.",
+                "meter_reset": False,
+                "usage": compact_usage,
+                "compact_cost_usd": _charge_compact_usage(),
+            }
 
         # Never accept a "successful" compact that grows (or barely shrinks) stored
         # context — that resets the UI meter while leaving the session larger.
@@ -1891,8 +1913,17 @@ async def compact_chat(chat_id: str) -> dict[str, Any]:
                 "compact_cost_usd": reject_cost,
             }
 
+        # A turn may have appended messages while the summarizer was running.
+        if not mem.exists() or mem.read_text(encoding="utf-8") != raw:
+            return {
+                "compacted": False,
+                "reason": "Session changed during compaction. Original history kept.",
+                "meter_reset": False,
+                "usage": compact_usage,
+                "compact_cost_usd": _charge_compact_usage() if mem.exists() else None,
+            }
         backup.write_text(raw, encoding="utf-8")
-        mem.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+        atomic_write_text(mem, "\n".join(kept_lines) + "\n")
         compact_cost = _charge_compact_usage()
 
         append_ui_event(
@@ -2631,11 +2662,10 @@ async def run_chat_turn(
         "request_count": 0,
         "max_input_tokens": 0,
         "long_context_request_count": 0,
-        "run_cost_usd": 0.0,
     }
-    ttft_samples: list[float] = []
-    decode_tps_samples: list[float] = []
-    step_ms_samples: list[float] = []
+    ttft_sum = steady_sum = 0.0
+    ttft_count = decode_count = 0
+    fast_for_cost = kwargs.get("fast_mode") is True and "fast_mode" in _agent_params
     model_id_for_cost = str(
         kwargs.get("model") or settings.get("model") or MODEL or ""
     )
@@ -2645,15 +2675,18 @@ async def run_chat_turn(
 
     def _session_message_count() -> int:
         mem = SESSIONS_MEMORY_DIR / f"{chat_id}.jsonl"
-        if not mem.exists():
+        try:
+            with mem.open("rb") as lines:
+                return sum(1 for line in lines if line.strip())
+        except FileNotFoundError:
             return 0
-        return sum(1 for ln in mem.read_text(encoding="utf-8").splitlines() if ln.strip())
 
     def _forward_legacy(kind: str, data: dict[str, Any]) -> None:
         if kind == "checkpoint":
             payload = dict(data or {})
             payload.setdefault("chat_id", chat_id)
-            payload.setdefault("message_count", _session_message_count())
+            if "message_count" not in payload:
+                payload["message_count"] = _session_message_count()
             # Best-effort: re-bind metadata on the library index for conversation restore.
             try:
                 from clawagents.memory.shadow_checkpoint import bind_checkpoint_meta
@@ -2693,6 +2726,7 @@ async def run_chat_turn(
 
     def _on_stream_event(ev: Any) -> None:
         nonlocal saw_assistant, tool_stage_started_at
+        nonlocal ttft_sum, ttft_count, steady_sum, decode_count
         if cancel_check():
             return
         kind = getattr(ev, "kind", "")
@@ -2757,8 +2791,9 @@ async def run_chat_turn(
             # Cost is summed per-request so the >272K long-context multiplier
             # applies only to requests that actually exceed the cliff.
             inp = _ev_usage_int(ev, "prompt_tokens", "input_tokens")
-            out = _ev_usage_int(ev, "output_tokens")
-            tot = _ev_usage_int(ev, "total_tokens")
+            out = _ev_usage_int(ev, "output_tokens", "completion_tokens")
+            tot = _ev_usage_int(ev, "total_tokens") or inp + out
+            request_model = str(getattr(ev, "model", "") or model_id_for_cost)
             cached = _ev_usage_int(
                 ev, "cached_input_tokens", "cache_read_tokens"
             )
@@ -2777,25 +2812,24 @@ async def run_chat_turn(
             usage_totals["max_input_tokens"] = max(
                 int(usage_totals["max_input_tokens"]), inp
             )
-            if long_context_multipliers(model_id_for_cost, inp) is not None:
+            if long_context_multipliers(request_model, inp) is not None:
                 usage_totals["long_context_request_count"] = (
                     int(usage_totals["long_context_request_count"]) + 1
                 )
             req_cost = estimate_usd(
-                model_id_for_cost,
+                request_model,
                 prompt_tokens=inp,
                 completion_tokens=out,
                 cached_input_tokens=cached,
                 cache_creation_tokens=created,
                 provider=provider_for_cost,
-                fast_mode=settings.get("fast_mode") is True and _supports_direct_openai_fast(
-                    model_id_for_cost, provider_for_cost, str(settings.get("base_url") or ""),
+                fast_mode=fast_for_cost and (
+                    request_model == model_id_for_cost
+                    or request_model.startswith(model_id_for_cost + "-")
                 ),
             )
             if req_cost is not None:
-                usage_totals["run_cost_usd"] = float(
-                    usage_totals["run_cost_usd"]
-                ) + float(req_cost)
+                usage_totals["run_cost_usd"] = usage_totals.get("run_cost_usd", 0.0) + req_cost
             ttft_ms = _ev_usage_float(ev, "time_to_first_token_ms", "ttft_ms")
             elapsed_ms = _ev_usage_float(ev, "elapsed_ms")
             decode_tps = _ev_usage_float(ev, "decode_tokens_per_sec", "decode_tps")
@@ -2803,18 +2837,25 @@ async def run_chat_turn(
                 decode_dur_ms = max(1.0, elapsed_ms - (ttft_ms or 0.0))
                 decode_tps = round(out / (decode_dur_ms / 1000.0), 1)
             if ttft_ms is not None:
-                ttft_samples.append(ttft_ms)
+                ttft_sum += ttft_ms
+                ttft_count += 1
                 usage_totals["time_to_first_token_ms"] = round(ttft_ms, 1)
-                usage_totals["avg_ttft_ms"] = round(sum(ttft_samples) / len(ttft_samples), 1)
+                usage_totals["avg_ttft_ms"] = round(ttft_sum / ttft_count, 1)
             if elapsed_ms is not None:
-                step_ms_samples.append(elapsed_ms)
                 usage_totals["elapsed_ms"] = round(elapsed_ms, 1)
-                usage_totals["max_step_ms"] = round(max(step_ms_samples), 1)
+                usage_totals["max_step_ms"] = max(
+                    usage_totals.get("max_step_ms", 0), usage_totals["elapsed_ms"]
+                )
             if decode_tps is not None:
-                decode_tps_samples.append(decode_tps)
+                decode_count += 1
                 usage_totals["decode_tokens_per_sec"] = round(decode_tps, 1)
-                steady = decode_tps_samples[1:] if len(decode_tps_samples) >= 2 else decode_tps_samples
-                usage_totals["steady_decode_tps"] = round(sum(steady) / len(steady), 1)
+                # Exclude warm-up once a second sample is available.
+                if decode_count > 1:
+                    steady_sum += decode_tps
+                steady = steady_sum / (decode_count - 1) if decode_count > 1 else decode_tps
+                # Newer cores weight throughput by decode time, rather than by call.
+                measured = _ev_usage_float(ev, "steady_decode_tps")
+                usage_totals["steady_decode_tps"] = round(measured or steady, 1)
             tot_in = int(usage_totals["prompt_tokens"])
             if tot_in > 0:
                 usage_totals["cache_hit_ratio"] = round(
@@ -2875,9 +2916,8 @@ async def run_chat_turn(
     async def _run_turn() -> Any:
         # Drop kwargs unsupported by the installed clawagents version
         # (PyPI lag vs extension features).
-        allowed = set(inspect.signature(create_claw_agent).parameters)
         agent = create_claw_agent(
-            **{k: v for k, v in kwargs.items() if k in allowed}
+            **{k: v for k, v in kwargs.items() if k in _agent_params}
         )
         _apply_openai_compat_guard(getattr(agent, "llm", None))
         # The engine's built-in hook still understands the legacy workspace
@@ -3076,8 +3116,8 @@ async def run_chat_turn(
     # to a single estimate on the cumulative blob only when no per-request
     # samples arrived (older engines / empty usage stream).
     run_cost_accum = usage_totals.get("run_cost_usd")
-    if request_count > 0 and isinstance(run_cost_accum, (int, float)):
-        run_cost_f = float(run_cost_accum)
+    if request_count > 0:
+        run_cost_f = float(run_cost_accum) if run_cost_accum is not None else None
     else:
         run_cost = estimate_usd(
             model_id_for_cost,
@@ -3086,9 +3126,7 @@ async def run_chat_turn(
             cached_input_tokens=cached_n,
             cache_creation_tokens=created_n,
             provider=provider_for_cost,
-            fast_mode=settings.get("fast_mode") is True and _supports_direct_openai_fast(
-                model_id_for_cost, provider_for_cost, str(settings.get("base_url") or ""),
-            ),
+            fast_mode=fast_for_cost,
         )
         run_cost_f = float(run_cost) if run_cost is not None else None
     # Rough next-prompt estimate: last request size (history+tools+system after
@@ -3107,6 +3145,7 @@ async def run_chat_turn(
         "next_prompt_est_tokens": next_prompt_est,
         "model": model_id_for_cost,
         "provider": provider_for_cost,
+        "fast_mode": fast_for_cost,
         "reasoning_effort": str(settings.get("reasoning_effort") or ""),
     }
     for telemetry_key in (

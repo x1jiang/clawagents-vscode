@@ -36,13 +36,18 @@ def test_usage_aliases_do_not_lose_cached_prompt_tokens():
 
 
 @pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("provider, model, fast", [
+    ("openai", "gpt-4o", False),
+    ("anthropic", "claude-opus-5-5", False),
+    ("anthropic", "claude-opus-5-5", True),
+])
 def test_turn_stream_final_and_persisted_usage_agree(
-    monkeypatch, tmp_path, legacy
+    monkeypatch, tmp_path, legacy, provider, model, fast
 ):
     meta = {
         "id": "usage-test",
         "session_cost_usd": 0,
-        "model_route": {"provider": "openai", "model": "gpt-4o"},
+        "model_route": {"provider": provider, "model": model, "fast_mode": fast},
     }
     persisted = []
     events = []
@@ -69,7 +74,7 @@ def test_turn_stream_final_and_persisted_usage_agree(
             "model": "gpt-4o",
         },
     )
-    monkeypatch.setattr(chats, "_resolve_model_kwargs", lambda *args: {})
+    monkeypatch.setattr("spawn_secrets.resolve_api_key", lambda *args: "test")
     monkeypatch.setattr(
         chats, "build_augmented_task", lambda _, content, settings: content
     )
@@ -106,7 +111,8 @@ def test_turn_stream_final_and_persisted_usage_agree(
                 result.efficiency = efficiency
             return result
 
-    def factory(workspace=None):
+    def factory(workspace=None, fast_mode=False):
+        assert fast_mode is fast
         return Agent()
 
     monkeypatch.setattr("clawagents.agent.create_claw_agent", factory)
@@ -114,7 +120,7 @@ def test_turn_stream_final_and_persisted_usage_agree(
         chat_id="usage-test",
         content="task",
         mode="auto",
-        model="gpt-4o",
+        model=model,
         on_event=lambda k, d: events.append((k, d)),
         before_tool_factory=lambda **kwargs: lambda *args: None,
         cancel_check=lambda: False,
@@ -126,6 +132,11 @@ def test_turn_stream_final_and_persisted_usage_agree(
     assert usage["cache_creation_tokens"] == 200
     assert usage["last_input_tokens"] == 1000
     assert usage["request_count"] == 2
+    assert usage["fast_mode"] is fast
+    if provider == "anthropic":
+        expected = 2 * (200 * 4 + 800 * .2 + 100 * 1 + 20 * 20) / 1_000_000
+        assert usage["run_cost_usd"] == pytest.approx(expected * (2 if fast else 1))
+    assert usage["session_cost_usd"] == usage["run_cost_usd"]
     assert patches[-1]["session_prompt_tokens"] == usage["session_prompt_tokens"]
     assert persisted[-1]["usage"] == usage
     if legacy:
@@ -148,3 +159,15 @@ def test_turn_stream_final_and_persisted_usage_agree(
 )
 def test_fused_validation_failure_keeps_changed_file_signal(payload, changed):
     assert chats.tool_mutation_succeeded(payload) is changed
+
+def test_cost_backfill_preserves_per_request_rates_and_explicit_zero(monkeypatch, tmp_path):
+    monkeypatch.setattr(chats, "chat_meta_path", lambda _: tmp_path / "metadata.json")
+    monkeypatch.setattr(chats, "load_settings", lambda: {"model": "gpt-6.3-astra"})
+    monkeypatch.setattr(chats, "read_ui_events", lambda _: [
+        {"kind": "done", "usage": {"prompt_tokens": 300_000, "run_cost_usd": 2.4}},
+        {"kind": "done", "usage": {"prompt_tokens": 500, "run_cost_usd": 0}},
+        {"kind": "done", "usage": {"prompt_tokens": 1000, "fast_mode": True}},
+    ])
+    meta = chats._ensure_session_cost({"id": "backfill"})
+    assert meta["session_prompt_tokens"] == 301_500
+    assert meta["session_cost_usd"] == pytest.approx(2.416)

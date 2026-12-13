@@ -1,3 +1,10 @@
+# 1.0.221
+
+- Restore long chats with a bounded page buffer. Older pages reuse a byte index that refreshes when the transcript changes. Corrupt lines no longer shift jump targets.
+- Use the selected thread model for manual compaction. Keep history when a summary fails or new messages arrive during summarization.
+- Include Claude Fast mode and summarizer output in estimates, preserve recorded costs during backfill, and reduce repeated timing calculations.
+- Require clawagents 6.20.106 or later for terminal, provider, and timing fixes.
+
 # 1.0.220
 
 - Select GPT-6.3 Astra in the OpenAI picker and enable Fast mode per conversation on direct OpenAI connections. GPT-6.1 Terra remains the default.
