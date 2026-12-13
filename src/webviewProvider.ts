@@ -1314,9 +1314,14 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
     await pending;
   }
 
-  private async refreshChats(query?: string): Promise<void> {
+  private latestChatRequest?: symbol;
+
+  private async refreshChats(query?: string, request = Symbol()): Promise<void> {
+    this.latestChatRequest = request;
     try {
-      const chats = ((await this.gateway.listChats(query)) as ChatSummary[]).map((chat) => ({
+      const results = await this.gateway.listChats(query) as ChatSummary[];
+      if (this.latestChatRequest !== request) return;
+      const chats = results.map((chat) => ({
         ...chat,
         running: this.runs.isActive(chat.id) || Boolean(chat.running),
       }));
@@ -2192,17 +2197,22 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
           this.post({ type: "error", message: err instanceof Error ? err.message : String(err) });
         }
         break;
-      case "search_chats":
+      case "search_chats": {
+        // Establish ordering before startup, which can itself resolve out of order.
+        const request = this.latestChatRequest = Symbol();
         try {
           await this.sidecar.ensureStarted();
-          await this.refreshChats(msg.query.trim() || undefined);
+          if (this.latestChatRequest !== request) return;
+          await this.refreshChats(msg.query.trim() || undefined, request);
         } catch (err) {
+          if (this.latestChatRequest !== request) return;
           this.post({
             type: "error",
             message: err instanceof Error ? err.message : String(err),
           });
         }
         break;
+      }
       case "regenerate":
         if (!this.chatId) {
           this.post({
