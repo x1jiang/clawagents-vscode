@@ -1441,12 +1441,16 @@ def create_app() -> FastAPI:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 
+    # Bound disk scans without blocking unrelated streams and cancellations.
+    chat_scans = asyncio.Semaphore(2)
+
     @app.get("/chats")
     async def chats_list(request: Request, q: str | None = None):
         denied = _auth_or_401(request)
         if denied:
             return denied
-        items = search_chats(q) if q else list_chats()
+        async with chat_scans:
+            items = await asyncio.to_thread(search_chats, q) if q else await asyncio.to_thread(list_chats)
         return [
             {**chat, "running": _is_chat_running(str(chat.get("id") or ""))}
             for chat in items

@@ -1090,6 +1090,35 @@ def _log_revision(stat: os.stat_result) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+# Keep previews separate from the page offsets. A large transcript can
+# still use fast paging when its navigation list is too large to retain.
+_PREVIEW_LIMIT = 4096
+_PREVIEWS: OrderedDict[Path, tuple[tuple[int, ...], int, list[dict[str, Any]]]] = OrderedDict()
+
+
+def _user_preview(index: int, event: dict[str, Any], limit: int) -> dict[str, Any]:
+    text = " ".join(display_user_text(str(event.get("text") or "")).split())
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "…"
+    return {"event_index": index, "text": text or "(empty message)", "ts": event.get("ts")}
+
+
+def _remember_previews(path: Path, stream: BinaryIO, revision: tuple[int, ...],
+                       limit: int, entries: list[dict[str, Any]]) -> None:
+    if not 1 <= limit <= 180 or len(entries) > _PREVIEW_LIMIT:
+        return
+    if any(e["ts"] is not None and not isinstance(e["ts"], (int, float)) for e in entries):
+        return
+    if revision != _log_revision(os.fstat(stream.fileno())):
+        return
+    snapshot = [entry.copy() for entry in entries]
+    with _PAGE_LOCK:
+        _PREVIEWS[path] = (revision, limit, snapshot)
+        _PREVIEWS.move_to_end(path)
+        if len(_PREVIEWS) > 4:
+            _PREVIEWS.popitem(last=False)
+
+
 def _read_page(stream: BinaryIO, path: Path, size: int, end: int | None) -> tuple[int, list[dict[str, Any]]]:
     stat = os.fstat(stream.fileno())
     with _PAGE_LOCK:
@@ -1111,12 +1140,20 @@ def _read_page(stream: BinaryIO, path: Path, size: int, end: int | None) -> tupl
     offsets = [0]
     page: deque[dict[str, Any]] = deque(maxlen=size)
     total = 0
+    previews: list[dict[str, Any]] | None = [] if size and end is None else None
     for event in _log_events(stream):
+        if previews is not None and event.get("kind") == "user":
+            if len(previews) < _PREVIEW_LIMIT:
+                previews.append(_user_preview(total, event, 180))
+            else:
+                previews = None
         if end is None or total < end:
             page.append(event)
         total += 1
         if total % _INDEX_STRIDE == 0:
             offsets.append(stream.tell())
+    if previews is not None:
+        _remember_previews(path, stream, _log_revision(stat), 180, previews)
     if _log_revision(os.fstat(stream.fileno())) == _log_revision(stat):
         with _PAGE_LOCK:
             _PAGE_INDEX[path] = (stat, total, offsets)
@@ -1161,57 +1198,79 @@ def read_ui_events_page(
 
 
 def list_user_event_index(chat_id: str, *, preview_chars: int = 180) -> list[dict[str, Any]]:
-    """Return navigation targets in the same valid-event space as restore."""
-    entries: list[dict[str, Any]] = []
+    """Reuse navigation previews for unchanged logs, never exposing cached dicts."""
     try:
-        with chat_ui_log_path(chat_id).open("rb") as stream:
-            for event_index, event in enumerate(_log_events(stream)):
-                if event.get("kind") != "user":
-                    continue
-                text = " ".join(display_user_text(str(event.get("text") or "")).split())
-                if len(text) > preview_chars:
-                    text = text[: preview_chars - 1].rstrip() + "…"
-                entries.append({
-                    "event_index": event_index,
-                    "text": text or "(empty message)",
-                    "ts": event.get("ts"),
-                })
+        path = chat_ui_log_path(chat_id)
+        with path.open("rb") as stream:
+            revision = _log_revision(os.fstat(stream.fileno()))
+            with _PAGE_LOCK:
+                cached = _PREVIEWS.get(path)
+                if cached and cached[:2] == (revision, preview_chars):
+                    _PREVIEWS.move_to_end(path)
+                else:
+                    cached = None
+            if cached:
+                return [entry.copy() for entry in cached[2]]
+            entries = [
+                _user_preview(i, event, preview_chars)
+                for i, event in enumerate(_log_events(stream))
+                if event.get("kind") == "user"
+            ]
+            _remember_previews(path, stream, revision, preview_chars, entries)
+            return entries
     except (OSError, ValueError):
         return []
-    return entries
+
+
+# Remember only a short query and its outcome per file. A failed substring
+# cannot match after the user types more characters around it.
+_SEARCH_RESULTS: OrderedDict[Path, tuple[tuple[int, ...], int, str, bool]] = OrderedDict()
 
 
 def _ui_log_contains(chat_id: str, needle: str, *, max_bytes: int = 512_000) -> bool:
-    """Stream-scan a chat UI log for ``needle`` without loading the whole file."""
-    try:
-        path = chat_ui_log_path(chat_id)
-    except ValueError:
-        return False
-    if not path.exists():
-        return False
+    """Search the bounded prefix of the current file revision."""
     needle_l = needle.lower()
     try:
+        path = chat_ui_log_path(chat_id)
         with path.open("r", encoding="utf-8", errors="replace") as f:
+            revision = _log_revision(os.fstat(f.fileno()))
+            with _PAGE_LOCK:
+                cached = _SEARCH_RESULTS.get(path)
+                if cached and cached[:2] == (revision, max_bytes):
+                    _, _, previous, matched = cached
+                    if (needle_l in previous if matched else previous in needle_l):
+                        _SEARCH_RESULTS.move_to_end(path)
+                        return matched
             read = 0
+            found = False
+            decode = json.JSONDecoder().decode
             for line in f:
-                read += len(line.encode("utf-8", errors="replace"))
+                read += len(line) if line.isascii() else len(line.encode("utf-8"))
                 if read > max_bytes:
                     break
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    if needle_l in line.lower():
-                        return True
-                    continue
-                text = str(ev.get("text") or ev.get("content") or "")
+                    ev = decode(line)
+                except (ValueError, RecursionError):
+                    text = line
+                else:
+                    if not isinstance(ev, dict):
+                        continue
+                    text = str(ev.get("text") or ev.get("content") or "")
                 if needle_l in text.lower():
-                    return True
-    except OSError:
+                    found = True
+                    break
+            if len(needle_l) <= 512 and revision == _log_revision(os.fstat(f.fileno())):
+                with _PAGE_LOCK:
+                    _SEARCH_RESULTS[path] = (revision, max_bytes, needle_l, found)
+                    _SEARCH_RESULTS.move_to_end(path)
+                    if len(_SEARCH_RESULTS) > 256:
+                        _SEARCH_RESULTS.popitem(last=False)
+            return found
+    except (OSError, ValueError):
         return False
-    return False
 
 
 def search_chats(

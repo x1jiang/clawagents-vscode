@@ -111,3 +111,28 @@ test("a recovered unassigned draft transfers into the next conversation", async 
   assert.equal(provider.drafts[""], undefined);
   assert(posted.some(message => message.type === "restore" && message.chatId === "chat_new" && message.draft === "unsent draft"));
 });
+
+test("superseded chat searches cannot overwrite newer results after startup or fetch", async () => {
+  for (const delay of ["startup", "fetch"]) {
+    const p = Object.create(ClawAgentsWebviewProvider.prototype);
+    const posted = [];
+    const gate = Promise.withResolvers();
+    let first = true;
+    p.sidecar = { ensureStarted: async () => {
+      if (first && delay === "startup") { first = false; await gate.promise; }
+    }};
+    p.gateway = { listChats: async (q) => {
+      if (q === "old" && delay === "fetch") await gate.promise;
+      return [{ id: q }];
+    }};
+    p.runs = { isActive: () => false };
+    p.modelRoutes = new Map();
+    p.post = msg => posted.push(msg);
+    const old = p.handleMessage({ type: "search_chats", query: "old" });
+    await new Promise(resolve => setImmediate(resolve));
+    await p.handleMessage({ type: "search_chats", query: "new" });
+    gate.resolve();
+    await old;
+    assert.deepEqual(posted.map(msg => msg.chats[0].id), ["new"]);
+  }
+});

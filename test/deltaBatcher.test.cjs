@@ -109,3 +109,24 @@ test("the provider posts through the batcher and disposes it", () => {
   assert.match(post.slice(0, 400), /new DeltaBatcher\(/);
   assert.match(provider, /this\.deltaBatcher\?\.dispose\(\)/);
 });
+
+test("long streams back off with a time bound and reset after a reply or chat switch", () => {
+  const { batcher, sent, timers, fire } = harness();
+  for (const [text, factor] of [["a".repeat(2048), 1], ["b".repeat(2048), 2], ["end", 3]]) {
+    batcher.post(delta(text));
+    assert.equal(timers[0].ms, factor * DELTA_FLUSH_INTERVAL_MS);
+    fire();
+    assert.deepEqual(sent.at(-1), delta(text));
+  }
+  batcher.post(delta("tail"));
+  batcher.post({ type: "assistant_message", chatId: "a", text: "final" });
+  assert.deepEqual(sent.at(-2), delta("tail"));
+  fire();
+  batcher.post(delta("c".repeat(5000)));
+  assert.equal(timers[0].ms, DELTA_FLUSH_INTERVAL_MS);
+  fire();
+  batcher.post(delta("short", "b"));
+  assert.equal(timers[0].ms, DELTA_FLUSH_INTERVAL_MS);
+  fire();
+  assert.deepEqual(sent.at(-1), delta("short", "b"));
+});

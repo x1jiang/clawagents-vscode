@@ -1,3 +1,10 @@
+# 1.0.222
+
+- Run history searches off the sidecar event loop, reuse results when typing a narrower query, and ignore superseded replies.
+- Reuse navigation previews for unchanged transcripts and build them during the first page scan.
+- Batch streamed Markdown updates less frequently as answers grow. Short replies retain the current cadence and final messages flush immediately.
+- Require clawagents 6.20.107 or later for faster token recounts and tool compaction.
+
 # 1.0.221
 
 - Restore long chats with a bounded page buffer. Older pages reuse a byte index that refreshes when the transcript changes. Corrupt lines no longer shift jump targets.

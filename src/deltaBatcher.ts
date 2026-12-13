@@ -1,6 +1,6 @@
 import type { HostToWebview } from "./protocol";
 
-/** Longest a streamed token waits before it is forwarded (~30 updates/s). */
+/** Base delay for short replies. Long replies wait at most three intervals. */
 export const DELTA_FLUSH_INTERVAL_MS = 33;
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -17,7 +17,7 @@ export type BatcherClock = {
  * posted to the webview is a state update that re-renders the transcript and
  * re-parses the streaming message's markdown, so a long answer cost O(n²) work
  * and visibly stuttered. Deltas for the same conversation are merged and sent
- * at most once per interval instead.
+ * at most once per interval. Grow the interval as Markdown gets more expensive.
  *
  * Ordering is preserved: any other message flushes the pending deltas first,
  * so a tool card or the final message can never overtake text that preceded it.
@@ -25,6 +25,8 @@ export type BatcherClock = {
 export class DeltaBatcher {
   private pending: Array<Extract<HostToWebview, { type: "assistant_delta" }>> = [];
   private timer: Timer | undefined;
+  private streamChat?: string;
+  private streamLength = 0;
 
   constructor(
     private readonly send: (msg: HostToWebview) => void,
@@ -35,9 +37,20 @@ export class DeltaBatcher {
   post(msg: HostToWebview): void {
     if (msg.type !== "assistant_delta") {
       this.flush();
+      if (msg.type === "assistant_reset" || msg.type === "assistant_message" ||
+          msg.type === "user_echo" || msg.type === "tool_started" ||
+          msg.type === "done" || msg.type === "error") {
+        if (!msg.chatId || msg.chatId === this.streamChat) this.streamLength = 0;
+      }
       this.send(msg);
       return;
     }
+    if (this.streamChat !== msg.chatId) {
+      this.streamChat = msg.chatId;
+      this.streamLength = 0;
+    }
+    const priorLength = this.streamLength;
+    this.streamLength += msg.delta.length;
     const last = this.pending[this.pending.length - 1];
     if (last && last.chatId === msg.chatId) {
       this.pending[this.pending.length - 1] = { ...last, delta: last.delta + msg.delta };
@@ -48,7 +61,7 @@ export class DeltaBatcher {
       this.timer = this.clock.setTimeout(() => {
         this.timer = undefined;
         this.flush();
-      }, this.intervalMs);
+      }, this.intervalMs * (priorLength >= 4096 ? 3 : priorLength >= 2048 ? 2 : 1));
     }
   }
 
@@ -75,5 +88,7 @@ export class DeltaBatcher {
       this.timer = undefined;
     }
     this.pending = [];
+    this.streamLength = 0;
+    this.streamChat = undefined;
   }
 }
