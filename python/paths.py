@@ -103,8 +103,12 @@ def read_project_instructions() -> str | None:
 
 def atomic_write_json(path: Path, data: Any) -> None:
     """Write JSON atomically without following a pre-planted tmp symlink."""
+    atomic_write_text(path, json.dumps(data, indent=2, default=str))
+
+
+def atomic_write_text(path: Path, payload: str) -> None:
+    """Replace a file only after its entire new contents are durable."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, indent=2, default=str)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",
