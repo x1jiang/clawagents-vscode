@@ -1,3 +1,10 @@
+# 1.0.224
+
+- Keep older messages with the correct conversation and prevent duplicate pages from double-clicks.
+- Search all chat transcripts including recent messages in long conversations. The results show up to 50 matches.
+- Reuse verified session cleanup and transcript indexes. Poll background runs using lightweight metadata.
+- Require clawagents 6.20.109 for bounded JSONL reads, consistent zero counts and SQLite message ordering.
+
 # 1.0.223
 
 - Keep Regenerate tied to its original conversation, ignore duplicate clicks, and preserve the previous answer until a replacement succeeds.

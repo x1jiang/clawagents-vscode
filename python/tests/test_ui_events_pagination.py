@@ -157,3 +157,95 @@ def test_history_requests_leave_the_event_loop(tmp_path, monkeypatch):
         assert client.get("/chats?q=test").json() == []
     assert len(workers) == len(loop) == 2
     assert set(loop).isdisjoint(workers)
+
+
+def test_owned_append_advances_page_and_preview_together(tmp_path, monkeypatch):
+    log = tmp_path / "pages"
+    monkeypatch.setattr(chats, "chat_ui_log_path", lambda _: log)
+    monkeypatch.setattr(chats, "ensure_dirs", lambda: None)
+    log.write_bytes(b'{"kind":"user","text":"line"}\n' * 511)
+    chats.read_ui_events_page("id")
+    original = chats._log_events
+    reads = []
+
+    def track(stream):
+        reads.append(stream.tell())
+        yield from original(stream)
+
+    monkeypatch.setattr(chats, "_log_events", track)
+    for text in ["at stride", "after stride"]:
+        chats.append_ui_event("id", {"kind": "user", "text": text})
+        assert chats.read_ui_events_page("id", tail=1)["events"][0]["text"] == text
+        assert chats.list_user_event_index("id")[-1]["text"] == text
+    assert len(reads) == 2 and min(reads) > 0
+    assert chats.count_ui_events("id") == 513
+    assert chats.list_user_event_index("id")[-1]["event_index"] == 512
+    log.write_bytes(b'{"partial":')
+    chats.count_ui_events("id")
+    chats.append_ui_event("id", {"kind": "user", "text": "after partial"})
+    assert chats.count_ui_events("id") == 1
+    assert reads[-1] == 0
+
+
+def test_search_matches_middle_and_tail_beyond_old_limits(tmp_path, monkeypatch):
+    log = tmp_path / "history"
+    large = json.dumps({"text": "x" * 520000}) + "\n"
+    log.write_text(large + '{"text":"middle"}\n' + large +
+                   json.dumps({"text": "最後の確認"}) + "\n")
+    monkeypatch.setattr(chats, "chat_ui_log_path", lambda cid: tmp_path / cid)
+    rows = [{"id": str(i)} for i in range(201)] + [{"id": "history"}]
+    monkeypatch.setattr(chats, "list_chats", lambda: rows)
+    assert chats.search_chats("middle") == [rows[-1]]
+    assert chats.search_chats("最後") == [rows[-1]]
+    assert not chats.search_chats("middle", max_chats=200)
+    log.write_text('{"text":"new"}\n')
+    assert not chats.search_chats("最後")
+
+
+def test_cleanup_skips_only_verified_prefix(tmp_path, monkeypatch):
+    mem = tmp_path / "session"
+    monkeypatch.setattr(chats, "ensure_dirs", lambda: None)
+    clean = b'{"role":"user","content":"ok"}\n'
+    stale = b'{"role":"user","content":"[System] Your last tool failed"}\n'
+    mem.write_bytes(clean * 100)
+    sanitize = lambda: chats.sanitize_session_memory_file("id", memory=mem)
+    assert sanitize() == 0
+    original = chats.json.loads
+    decoded = []
+
+    def tracked(line, *args, **kwargs):
+        decoded.append(line)
+        return original(line, *args, **kwargs)
+
+    monkeypatch.setattr(chats.json, "loads", tracked)
+    assert sanitize() == 0 and not decoded
+    with mem.open("ab") as f:
+        f.write(stale)
+    assert sanitize() == 1
+    assert len([s for s in decoded if s]) == 1
+    assert mem.read_bytes().startswith(clean * 100)
+    assert b"Prior turn checkpoint" in mem.read_bytes()
+    assert sanitize() == 0
+    mem.write_bytes(stale + clean * 150)
+    assert sanitize() == 1
+    assert b"Your last tool failed" not in mem.read_bytes()
+    mem.write_bytes(stale[:-4])
+    assert sanitize() == 0
+    with mem.open("ab") as f:
+        f.write(stale[-4:])
+    assert sanitize() == 1
+
+
+def test_metadata_revision_changes_on_same_count_replace(tmp_path, monkeypatch):
+    meta = tmp_path / "meta.json"
+    meta.write_text('{"id":"a"}')
+    log = tmp_path / "events"
+    monkeypatch.setattr(chats, "chat_meta_path", lambda _: meta)
+    monkeypatch.setattr(chats, "chat_ui_log_path", lambda _: log)
+    monkeypatch.setattr(chats, "_migrate_model_route", lambda row, path: row)
+    log.write_text('{"text":"a"}\n')
+    old = chats.get_chat_meta("a")["events_revision"]
+    other = tmp_path / "replace"
+    other.write_text('{"text":"b"}\n')
+    other.replace(log)
+    assert chats.get_chat_meta("a")["events_revision"] != old

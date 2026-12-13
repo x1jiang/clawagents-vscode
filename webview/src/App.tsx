@@ -2145,6 +2145,7 @@ export function App() {
   const [pendingQueryJump, setPendingQueryJump] = useState<QueryIndexEntry>();
   /** How many trailing items to mount (virtualization window). */
   const [renderWindow, setRenderWindow] = useState(TRANSCRIPT_RENDER_CHUNK);
+  const pageRef = useRef({ pageGeneration: 0, before: 0 });
   const [eventsHasMore, setEventsHasMore] = useState(false);
   const [draft, setDraft] = useState("");
   const [composerPreviewCollapsed, setComposerPreviewCollapsed] = useState(false);
@@ -3462,6 +3463,7 @@ export function App() {
           stickToBottomRef.current = true;
           window.requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ block: "end" }));
           setRenderWindow(TRANSCRIPT_RENDER_CHUNK);
+          pageRef.current = { pageGeneration: msg.pageGeneration ?? 0, before: msg.eventsOffset ?? 0 };
           setEventsHasMore(Boolean(msg.eventsHasMore));
           setDraft(msg.draft || "");
           setComposerPreviewCollapsed(false);
@@ -3532,6 +3534,7 @@ export function App() {
           stickToBottomRef.current = false;
           setItems((msg.items as ChatItem[]) || []);
           setRenderWindow(Math.max(TRANSCRIPT_RENDER_CHUNK, msg.items.length));
+          pageRef.current = { pageGeneration: msg.pageGeneration ?? 0, before: msg.eventsOffset ?? 0 };
           setEventsHasMore(Boolean(msg.eventsHasMore));
           setPendingQueryJump({
             eventIndex: msg.targetEventIndex,
@@ -3539,11 +3542,14 @@ export function App() {
           });
           break;
         case "prepend_items": {
+          if (msg.chatId !== chatIdRef.current || transcriptLoadingRef.current ||
+              msg.pageGeneration !== pageRef.current.pageGeneration || msg.before !== pageRef.current.before) break;
           const older = (msg.items as ChatItem[]) || [];
           if (older.length) {
             setItems((prev) => [...older, ...prev]);
             setRenderWindow((w) => w + older.length);
           }
+          pageRef.current = { pageGeneration: msg.pageGeneration ?? 0, before: msg.eventsOffset ?? 0 };
           setEventsHasMore(Boolean(msg.eventsHasMore));
           break;
         }
@@ -6567,6 +6573,9 @@ export function App() {
                 : "Select for batch actions · Shift-click selects a range · Cmd/Ctrl-click toggles"}
             </div>
           )}
+          {historyQuery.trim() && !historySearching && chats.length >= 50 && (
+            <div className="muted tiny history-hint">Showing the first 50 matches. Narrow your search to see more.</div>
+          )}
           {chats.length ? (
             <div className="chat-sections">
               {renderHistorySection("pinned", "Pinned", pinnedChats)}
@@ -8310,7 +8319,7 @@ export function App() {
                   className="ghost"
                   onClick={() => {
                     if (eventsHasMore) {
-                      post({ type: "load_older_chat" });
+                      post({ type: "load_older_chat", chatId, ...pageRef.current });
                     }
                     setRenderWindow((w) => w + TRANSCRIPT_RENDER_CHUNK);
                   }}

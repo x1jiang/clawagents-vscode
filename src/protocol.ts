@@ -287,6 +287,7 @@ export type HostToWebview =
       busy?: boolean;
       sessionCostUsd?: number;
       /** Absolute offset of first restored event in the UI log. */
+      pageGeneration?: number;
       eventsOffset?: number;
       eventsTotal?: number;
       eventsHasMore?: boolean;
@@ -294,6 +295,9 @@ export type HostToWebview =
     }
   | {
       type: "prepend_items";
+      chatId: string;
+      pageGeneration: number;
+      before: number;
       items: unknown[];
       eventsOffset: number;
       eventsTotal?: number;
@@ -303,6 +307,7 @@ export type HostToWebview =
       /** Replaces the mounted transcript with the page surrounding a query. */
       type: "jump_to_query";
       chatId: string;
+      pageGeneration: number;
       targetEventIndex: number;
       items: unknown[];
       eventsOffset: number;
@@ -519,7 +524,7 @@ export type WebviewToHost =
   | { type: "close_side_chat"; chatId: string }
   | { type: "select_chat"; chatId: string }
   | { type: "set_chat_model_route"; chatId: string; modelRoute: ModelRoute }
-  | { type: "load_older_chat" }
+  | { type: "load_older_chat"; chatId?: string; pageGeneration?: number; before?: number }
   | { type: "load_query_index" }
   | { type: "jump_to_query"; eventIndex: number }
   | { type: "delete_chat"; chatId: string }
@@ -666,7 +671,7 @@ const NO_PAYLOAD_MESSAGES = new Set([
   "ready", "clear", "new_chat", "deselect_chat", "pick_attach_files",
   "clear_images", "clear_files", "compact_chat", "unlock_chat", "restart_sidecar", "select_python", "install_python_deps", "load_settings", "setup_local_gemma", "stop_local_gemma",
   "load_skills", "pick_skill_dir", "set_api_key", "clear_api_key", "load_diagnostics",
-  "load_stats", "load_skill_usage", "clear_skill_usage", "load_harness_optimize", "cancel_harness_optimize", "rollback_harness_optimize", "bug_report_capture_screenshot", "load_older_chat", "load_query_index",
+  "load_stats", "load_skill_usage", "clear_skill_usage", "load_harness_optimize", "cancel_harness_optimize", "rollback_harness_optimize", "bug_report_capture_screenshot", "load_query_index",
   "list_jobs", "load_pinned",
 ]);
 
@@ -846,6 +851,11 @@ export function parseWebviewToHost(value: unknown): WebviewToHost | undefined {
       return opaqueId(value.chatId) ? value as WebviewToHost : undefined;
     case "regenerate":
       return optionalOpaqueId(value.chatId) ? value as WebviewToHost : undefined;
+    case "load_older_chat":
+      return optionalOpaqueId(value.chatId)
+        && (value.before === undefined || (Number.isSafeInteger(value.before) && Number(value.before) > 0))
+        && (value.pageGeneration === undefined || Number.isSafeInteger(value.pageGeneration))
+        ? value as WebviewToHost : undefined;
     case "jump_to_query":
       return Number.isInteger(value.eventIndex) && Number(value.eventIndex) >= 0
         ? value as WebviewToHost : undefined;
