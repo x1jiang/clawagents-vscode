@@ -1,3 +1,9 @@
+# 1.0.220
+
+- Select GPT-6.3 Astra in the OpenAI picker and enable Fast mode per conversation on direct OpenAI connections. GPT-6.1 Terra remains the default.
+- Show the 1,050,000-token context window and estimate Standard and Fast costs, including cached inputs, 30-minute cache writes and long-context pricing above 272,000 input tokens.
+- Require clawagents 6.20.105 or later for GPT-6.3 Astra Fast mode.
+
 # 1.0.219
 
 - **GPT-6+ review hardening (`python/chats.py`, `webview/src/modelSelection.ts`):** guard per-turn `chat()` calls on older `clawagents<=6.20.102` wheels so empty-response retry temperature bumps cannot re-introduce `temperature`; share `_openai_model_rejects_none_effort()` (with vendor-prefix stripping) in `_resolve_model_kwargs()`; align future `gpt-6.3+` reasoning models for Responses tool routing and effort options (`Light`/`Medium`/`High`/`Extra High`/`Max`, removing the unreachable `gpt-6.1-terra` branch); switch media-token exclusions to delimiter-bounded matching; narrow lazy-import exception handlers to `(ImportError, AttributeError)`; and bump the required Python core floor to **6.20.104**.
