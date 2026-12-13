@@ -15,7 +15,7 @@ test("thread model route is restored, patched, queued, and sent atomically", () 
   assert.match(provider, /private chatRouteSaveChain: Promise<void> = Promise\.resolve\(\)/);
   assert.match(provider, /modelRoute: modelRouteOverride \?\? this\.modelRoutes\.get\(requestedChatId\)/);
   assert.match(provider, /model_route: msg\.modelRoute/);
-  assert.match(provider, /modelRoute,\s*\n\s*\);/);
+  assert.match(provider, /modelRoute,\s*retryRevision,\s*\);/);
   assert.match(app, /set_chat_model_route/);
   assert.match(app, /modelRoute: threadModelRouteRef\.current \?\? undefined/);
   assert.match(app, /Default model for new chats/);

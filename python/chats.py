@@ -10,7 +10,7 @@ import re
 import shutil
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from itertools import islice
 from pathlib import Path
 from threading import Lock
@@ -18,6 +18,7 @@ from typing import Any, BinaryIO, Callable
 
 from caveman_prompt import CAVEMAN_INSTRUCTION
 from grants import GrantStore
+from regeneration import RetryDraft, recover_retry
 from paths import (
     CHAT_GROUPS_FILE,
     CHATS_DIR,
@@ -647,6 +648,7 @@ def get_chat(chat_id: str) -> dict[str, Any] | None:
     meta = read_json(path, None)
     if not isinstance(meta, dict):
         return None
+    recover_retry(chat_id)
     meta = _ensure_session_cost(meta)
     return _migrate_model_route(meta, path)
 
@@ -680,6 +682,16 @@ def get_chat_meta(chat_id: str) -> dict[str, Any] | None:
     return {**meta, "has_ui_events": has_ui_events}
 
 
+def _cost_events(chat_id: str) -> Iterator[dict[str, Any]]:
+    try:
+        with chat_ui_log_path(chat_id).open("rb") as stream:
+            # Most lines are tool and assistant output. Only decode potential
+            # done events, including escaped names from older serializers.
+            yield from _log_events(line for line in stream if b'"done"' in line or b'\\u' in line)
+    except FileNotFoundError:
+        return
+
+
 def _ensure_session_cost(meta: dict[str, Any]) -> dict[str, Any]:
     """Backfill session_cost_usd from UI done-events when missing (pre-0.4.6 chats)."""
     if "session_cost_usd" in meta and meta.get("session_cost_usd") is not None:
@@ -695,7 +707,7 @@ def _ensure_session_cost(meta: dict[str, Any]) -> dict[str, Any]:
     cost = 0.0
     prompt_n = 0
     completion_n = 0
-    for ev in read_ui_events(chat_id):
+    for ev in _cost_events(chat_id):
         if ev.get("kind") != "done":
             continue
         usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
@@ -726,13 +738,21 @@ def _ensure_session_cost(meta: dict[str, Any]) -> dict[str, Any]:
         )
         if run:
             cost += float(run)
+    # Merge only the computed counters into the latest metadata after the scan.
+    path = chat_meta_path(chat_id)
+    latest = read_json(path, None)
+    if isinstance(latest, dict):
+        if latest.get("session_cost_usd") is not None:
+            return latest
+        meta = latest
     meta = dict(meta)
     meta["session_cost_usd"] = cost
     meta["session_prompt_tokens"] = prompt_n
     meta["session_completion_tokens"] = completion_n
     meta["session_total_tokens"] = prompt_n + completion_n
     try:
-        atomic_write_json(chat_meta_path(chat_id), meta)
+        if latest is not None:
+            atomic_write_json(path, meta)
     except OSError:
         pass
     return meta
@@ -1011,6 +1031,7 @@ def append_tool_ui_event(
     payload: dict[str, Any],
     *,
     perceived_started_at: float | None = None,
+    log_path: Path | None = None,
 ) -> float:
     """Persist the bounded subset required to reconstruct a tool card."""
     event: dict[str, Any] = {
@@ -1033,19 +1054,21 @@ def append_tool_ui_event(
                 "output": str(output or "")[:TOOL_UI_OUTPUT_MAX_CHARS],
             }
         )
+    if log_path is not None:
+        return append_ui_event(chat_id, event, log_path=log_path)
     return append_ui_event(chat_id, event)
 
 
-def append_ui_event(chat_id: str, event: dict[str, Any]) -> float:
+def append_ui_event(chat_id: str, event: dict[str, Any], *, log_path: Path | None = None) -> float:
     ensure_dirs()
-    path = chat_ui_log_path(chat_id)
+    path = log_path or chat_ui_log_path(chat_id)
     timestamp = now_ts()
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": timestamp, **event}, default=str) + "\n")
     return timestamp
 
 
-def _log_events(stream: BinaryIO) -> Iterator[dict[str, Any]]:
+def _log_events(stream: Iterable[bytes]) -> Iterator[dict[str, Any]]:
     """Use one definition of a valid event for restore, indexing and navigation."""
     decode = json.JSONDecoder().decode
     for line in stream:
@@ -1292,45 +1315,6 @@ def search_chats(
     return hits
 
 
-def truncate_after_last_user(chat_id: str) -> None:
-    """Remove the last user turn and everything after it (for regenerate).
-
-    Truncates both the UI event log and the agent's session memory so the
-    regenerated turn does not see the previous answer in its context.
-    """
-    events = read_ui_events(chat_id)
-    last_user = -1
-    for i, ev in enumerate(events):
-        if ev.get("kind") == "user":
-            last_user = i
-    if last_user >= 0:
-        kept = events[:last_user]
-        path = chat_ui_log_path(chat_id)
-        with path.open("w", encoding="utf-8") as f:
-            for ev in kept:
-                f.write(json.dumps(ev, default=str) + "\n")
-    _truncate_session_after_last_user(chat_id)
-
-
-def _truncate_session_after_last_user(chat_id: str) -> None:
-    """Drop the last user message and everything after it from session memory."""
-    mem = SESSIONS_MEMORY_DIR / f"{chat_id}.jsonl"
-    if not mem.exists():
-        return
-    lines = [ln for ln in mem.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    last_user = -1
-    for i, ln in enumerate(lines):
-        try:
-            if json.loads(ln).get("role") == "user":
-                last_user = i
-        except json.JSONDecodeError:
-            continue
-    if last_user < 0:
-        return
-    kept = lines[:last_user]
-    mem.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
-
-
 # Cap so a long abandoned branch cannot dominate the restored context.
 _BRANCH_SUMMARY_MAX_ITEMS = 6
 _BRANCH_SUMMARY_SNIPPET = 240
@@ -1389,76 +1373,45 @@ def truncate_to_prompt_index(
     *,
     user_text: str = "",
     message_count: int | None = None,
+    turn_id: str | None = None,
+    validate_only: bool = False,
 ) -> dict[str, Any]:
-    """Truncate UI + session memory to a rewind snapshot conversation marker."""
+    """Match a stable UI turn, or a unique legacy prompt. Never guess on duplicates."""
+    safe_id(chat_id, kind="chat_id")
     events = read_ui_events(chat_id)
-    target_user = (user_text or "").strip()
-    kept_events: list[dict[str, Any]] = []
-    if target_user:
-        for i, ev in enumerate(events):
-            if ev.get("kind") == "user" and display_user_text(
-                str(ev.get("text") or "")
-            ).strip() == display_user_text(target_user).strip():
-                kept_events = events[: i + 1]
-                break
-    if not kept_events and message_count is not None and message_count > 0:
-        user_seen = 0
-        for i, ev in enumerate(events):
-            if ev.get("kind") == "user":
-                user_seen += 1
-            if user_seen >= message_count:
-                kept_events = events[: i + 1]
-                break
-    branch_note = ""
-    if kept_events:
-        # Carry forward what the discarded attempt learned before dropping it.
-        branch_note = summarize_abandoned_branch(events[len(kept_events):])
-        if branch_note:
-            kept_events = kept_events + [
-                {"kind": "status", "text": branch_note, "branch_summary": True}
-            ]
-        path = chat_ui_log_path(chat_id)
-        with path.open("w", encoding="utf-8") as f:
-            for ev in kept_events:
-                f.write(json.dumps(ev, default=str) + "\n")
-    _truncate_session_to_message_count(chat_id, message_count, user_text=target_user)
-    return {
-        "ok": True,
-        "chat_id": chat_id,
-        "prompt_index": prompt_index,
-        "kept_events": len(kept_events),
-        "branch_summary": branch_note,
-    }
-
-
-def _truncate_session_to_message_count(
-    chat_id: str,
-    message_count: int | None,
-    *,
-    user_text: str = "",
-) -> None:
-    """Drop session memory after rewind snapshot message_count / user_text."""
-    mem = SESSIONS_MEMORY_DIR / f"{chat_id}.jsonl"
-    if not mem.exists():
-        return
-    lines = [ln for ln in mem.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    kept: list[str] = []
-    target_user = (user_text or "").strip()
-    if target_user:
-        for i, ln in enumerate(lines):
-            try:
-                row = json.loads(ln)
-            except json.JSONDecodeError:
-                continue
-            if row.get("role") == "user" and display_user_text(
-                str(row.get("content") or "")
-            ).strip() == display_user_text(target_user).strip():
-                kept = lines[: i + 1]
-                break
-    elif message_count is not None and message_count > 0:
-        kept = lines[:message_count]
-    if kept:
-        mem.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+    users = [i for i, event in enumerate(events) if event.get("kind") == "user"]
+    target = display_user_text(user_text).strip()
+    if turn_id:
+        matches = [i for i in users if events[i].get("turn_id") == turn_id]
+    else:
+        matches = [i for i in users if target and
+                   display_user_text(str(events[i].get("text") or "")).strip() == target]
+    if len(matches) != 1:
+        raise ValueError("Cannot uniquely identify the original turn. History kept.")
+    end = matches[0] + 1
+    memory = SESSIONS_MEMORY_DIR / f"{chat_id}.jsonl"
+    memory_text = None
+    if memory.is_file() and memory.stat().st_size:
+        lines = memory.read_text(encoding="utf-8").splitlines(keepends=True)
+        # Count user turns, not assistant/tool rows. Compacted or incomplete
+        # session memory cannot be safely aligned using a text prefix.
+        positions = [i for i, line in enumerate(lines)
+                     if line.strip() and json.loads(line).get("role") == "user"]
+        if len(positions) != len(users):
+            raise ValueError("Session memory and transcript no longer align. History kept.")
+        pos = positions[users.index(matches[0])]
+        memory_text = "".join(lines[:pos + 1])
+    if validate_only:
+        return {"ok": True}
+    kept = events[:end]
+    branch_note = summarize_abandoned_branch(events[end:])
+    if branch_note:
+        kept.append({"kind": "status", "text": branch_note, "branch_summary": True})
+    atomic_write_text(chat_ui_log_path(chat_id), "".join(json.dumps(e) + "\n" for e in kept))
+    if memory_text is not None:
+        atomic_write_text(memory, memory_text)
+    return {"ok": True, "chat_id": chat_id, "prompt_index": prompt_index,
+            "kept_events": len(kept), "branch_summary": branch_note}
 
 
 def _decide_by_mode(mode: str, file_path: str | None) -> str | None:
@@ -1477,14 +1430,14 @@ def _decide_by_mode(mode: str, file_path: str | None) -> str | None:
     return None
 
 
-def build_augmented_task(chat_id: str, content: str, settings: dict[str, Any]) -> str:
+def build_augmented_task(chat_id: str, content: str, settings: dict[str, Any], *, memory: Path | None = None) -> str:
     """Augment the first user turn with workspace system prompt only.
 
     Project rules (CLAUDE.md / AGENTS.md / .clawagents/rules) are injected
     every LLM round via clawagents memory/rules — do not also wrap them into
     the user task (that caused double-injection and fade-after-compact).
     """
-    mem_path = SESSIONS_MEMORY_DIR / f"{chat_id}.jsonl"
+    mem_path = memory or SESSIONS_MEMORY_DIR / f"{chat_id}.jsonl"
     is_first = not mem_path.exists() or mem_path.stat().st_size == 0
     if not is_first:
         return content
@@ -1520,13 +1473,13 @@ _SESSION_UNLOCK_NOTE = (
 )
 
 
-def sanitize_session_memory_file(chat_id: str) -> int:
+def sanitize_session_memory_file(chat_id: str, *, memory: Path | None = None) -> int:
     """Scrub prior-turn [System] stop/rethink directives and tool-lock claims from session JSONL."""
     from paths import safe_id
 
     ensure_dirs()
     cid = safe_id(chat_id, kind="chat_id")
-    mem = SESSIONS_MEMORY_DIR / f"{cid}.jsonl"
+    mem = memory or SESSIONS_MEMORY_DIR / f"{cid}.jsonl"
     if not mem.exists():
         return 0
     try:
@@ -2361,9 +2314,11 @@ async def run_chat_turn(
     images: list[dict[str, Any]] | None = None,
     files: list[dict[str, Any]] | None = None,
     run_id: str | None = None,
+    retry: RetryDraft | None = None,
     attach_run_context: Callable[[str, Any], None] | None = None,
 ) -> dict[str, Any]:
     """Run one multi-turn-aware agent invoke. Called from a worker thread's event loop."""
+    from functools import partial
     from clawagents.agent import create_claw_agent
     from clawagents.run_context import RunContext
     from clawagents.session.backends import JsonlFileSession
@@ -2371,6 +2326,8 @@ async def run_chat_turn(
     # Keys come from spawn_secrets via _resolve_model_kwargs(api_key=…);
     # sidecar also sets CLAWAGENTS_SKIP_DOTENV so clawagents won't reload .env.
     ensure_dirs()
+    record_ui = partial(append_ui_event, log_path=retry.ui) if retry else append_ui_event
+    record_tool = partial(append_tool_ui_event, log_path=retry.ui) if retry else append_tool_ui_event
     default_settings = load_settings()
     requested_route = normalize_model_route(model_route)
     meta = get_chat(chat_id) or create_chat(
@@ -2385,7 +2342,7 @@ async def run_chat_turn(
         or normalize_model_route(meta.get("model_route"))
         or model_route_from_settings(default_settings, model=model)
     )
-    if requested_route and requested_route != normalize_model_route(meta.get("model_route")):
+    if not retry and requested_route and requested_route != normalize_model_route(meta.get("model_route")):
         meta = patch_chat(chat_id, model_route=requested_route)
     settings = settings_with_model_route(default_settings, route)
 
@@ -2413,7 +2370,7 @@ async def run_chat_turn(
             "is not currently trusted. Open Settings, select the endpoint, and approve it again."
         )
         on_event("error", {"text": msg})
-        append_ui_event(chat_id, {"kind": "error", "text": msg})
+        record_ui(chat_id, {"kind": "error", "text": msg})
         return {"ok": False, "error": msg}
     effective_model = (model or settings.get("model") or "").strip()
     if effective_model.lower() in ("default",):
@@ -2428,7 +2385,7 @@ async def run_chat_turn(
             f"Custom base URL is set ({base_url}) but model is empty/default."
         )
         on_event("error", {"text": msg})
-        append_ui_event(chat_id, {"kind": "error", "text": msg})
+        record_ui(chat_id, {"kind": "error", "text": msg})
         return {"ok": False, "error": msg}
 
     # Stale Settings: Provider=OpenAI (api.openai.com) but Model still an
@@ -2452,24 +2409,32 @@ async def run_chat_turn(
             "(e.g. gpt-5.6-terra), or switch Provider to Ollama."
         )
         on_event("error", {"text": msg})
-        append_ui_event(chat_id, {"kind": "error", "text": msg})
+        record_ui(chat_id, {"kind": "error", "text": msg})
         return {"ok": False, "error": msg}
 
-    if meta.get("title") in (None, "", "New chat"):
+    if not retry and meta.get("title") in (None, "", "New chat"):
         patch_chat(chat_id, title=_title_from_text(content), mode=mode)
-    else:
+    elif not retry:
         patch_chat(chat_id, mode=mode)
 
     # Chat history shows only what the user typed; full `content` (with optional
     # editor context) still goes to the agent below.
-    tool_stage_started_at = append_ui_event(
+    turn_id = uuid.uuid4().hex
+    run_context._metadata.update(rewind_chat_id=chat_id, rewind_turn_id=turn_id)
+    tool_stage_started_at = record_ui(
         chat_id,
-        {"kind": "user", "text": display_user_text(content)},
+        {"kind": "user", "text": display_user_text(content), "turn_id": turn_id},
     )
 
-    augmented = build_augmented_task(chat_id, content, settings)
-    sanitize_session_memory_file(chat_id)
-    session = JsonlFileSession(chat_id, dir_path=SESSIONS_MEMORY_DIR)
+    if retry:
+        augmented = build_augmented_task(chat_id, content, settings, memory=retry.memory)
+        sanitize_session_memory_file(chat_id, memory=retry.memory)
+        memory_prefix = retry.memory.stat().st_size
+        session = JsonlFileSession(chat_id, file_path=retry.memory)
+    else:
+        augmented = build_augmented_task(chat_id, content, settings)
+        sanitize_session_memory_file(chat_id)
+        session = JsonlFileSession(chat_id, dir_path=SESSIONS_MEMORY_DIR)
 
     kwargs: dict[str, Any] = {"streaming": True}
     kwargs.update(_resolve_model_kwargs(None, settings))
@@ -2733,7 +2698,7 @@ async def run_chat_turn(
     )
 
     def _session_message_count() -> int:
-        mem = SESSIONS_MEMORY_DIR / f"{chat_id}.jsonl"
+        mem = retry.memory if retry else SESSIONS_MEMORY_DIR / f"{chat_id}.jsonl"
         try:
             with mem.open("rb") as lines:
                 return sum(1 for line in lines if line.strip())
@@ -2801,7 +2766,7 @@ async def run_chat_turn(
             text = str(getattr(ev, "content", "") or "")
             if text.strip():
                 saw_assistant = True
-                tool_stage_started_at = append_ui_event(
+                tool_stage_started_at = record_ui(
                     chat_id,
                     {"kind": "assistant", "text": text},
                 )
@@ -2812,7 +2777,7 @@ async def run_chat_turn(
                 "call_id": getattr(ev, "call_id", "") or "",
                 "args": getattr(ev, "args", None) or {},
             }
-            append_tool_ui_event(
+            record_tool(
                 chat_id,
                 "tool_started",
                 payload,
@@ -2832,7 +2797,7 @@ async def run_chat_turn(
                 "output": out if str(out).strip() else (err or ""),
                 "error": err,
             }
-            tool_stage_started_at = append_tool_ui_event(
+            tool_stage_started_at = record_tool(
                 chat_id,
                 "tool_completed",
                 payload,
@@ -2942,7 +2907,7 @@ async def run_chat_turn(
             payload = data or {}
             if kind == "tool_skipped":
                 payload = {**payload, "success": False}
-                tool_stage_started_at = append_tool_ui_event(
+                tool_stage_started_at = record_tool(
                     chat_id,
                     "tool_completed",
                     payload,
@@ -2955,7 +2920,7 @@ async def run_chat_turn(
                     or ""
                 ).strip()
                 if err_text:
-                    append_ui_event(chat_id, {"kind": "error", "text": err_text})
+                    record_ui(chat_id, {"kind": "error", "text": err_text})
             elif kind == "warn":
                 warn_text = str(
                     payload.get("message") or payload.get("text") or ""
@@ -2965,7 +2930,7 @@ async def run_chat_turn(
                     and not warn_text.startswith("tool output crushed/stored id=")
                     and warn_text not in ("cancelled", "interrupted")
                 ):
-                    append_ui_event(
+                    record_ui(
                         chat_id, {"kind": "status", "text": f"⚠ {warn_text}"}
                     )
             on_event(kind, payload)
@@ -3251,7 +3216,7 @@ async def run_chat_turn(
         and not is_cancelled_turn
         and status != "error"
     ):
-        tool_stage_started_at = append_ui_event(
+        tool_stage_started_at = record_ui(
             chat_id,
             {"kind": "assistant", "text": out_text},
         )
@@ -3267,13 +3232,13 @@ async def run_chat_turn(
             "(output token limit or reasoning budget was exhausted). "
             "Try sending again or lowering Reasoning Effort."
         )
-        append_ui_event(chat_id, {"kind": "status", "text": f"⚠ {empty_msg}"})
+        record_ui(chat_id, {"kind": "status", "text": f"⚠ {empty_msg}"})
         on_event("warn", {"message": empty_msg})
 
     if is_cancelled_turn:
-        append_ui_event(chat_id, {"kind": "status", "text": "Cancelled"})
+        record_ui(chat_id, {"kind": "status", "text": "Cancelled"})
     else:
-        append_ui_event(
+        record_ui(
             chat_id,
             {
                 "kind": "done",
@@ -3283,9 +3248,16 @@ async def run_chat_turn(
                 "usage": usage_payload,
             },
         )
+    if retry:
+        if (is_cancelled_turn or cancel_check() or status not in ("done", "completed", "success")
+                or not (saw_assistant or out_text.strip())):
+            raise RuntimeError("Regeneration did not complete. Previous answer kept.")
+        if retry.memory.stat().st_size <= memory_prefix:
+            raise RuntimeError("Session was not saved. Previous answer kept.")
+        retry.commit()
     patch_chat(
         chat_id,
-        message_count=int(latest.get("message_count") or 0) + 1,
+        message_count=int(latest.get("message_count") or 0) + (0 if retry else 1),
         updated_at=now_ts(),
         session_cost_usd=session_cost,
         session_prompt_tokens=session_prompt,

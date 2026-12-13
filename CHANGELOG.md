@@ -1,3 +1,10 @@
+# 1.0.223
+
+- Keep Regenerate tied to its original conversation, ignore duplicate clicks, and preserve the previous answer until a replacement succeeds.
+- Read only the tail of the log to prepare a retry. Stage changes and calculate missing historical costs off the event loop.
+- Check package metadata at startup and validate imports in the running bridge. Keep full diagnostics available for repair.
+- Require clawagents 6.20.108 for chat and turn identifiers in snapshots. Rewind remains disabled.
+
 # 1.0.222
 
 - Run history searches off the sidecar event loop, reuse results when typing a narrower query, and ignore superseded replies.

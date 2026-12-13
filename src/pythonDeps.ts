@@ -5,7 +5,7 @@ import * as vscode from "vscode";
 import { curatedProcessEnv } from "./envCurate";
 
 /** Minimum clawagents version required by this extension host. */
-export const MIN_CLAWAGENTS_VERSION: [number, number, number] = [6, 20, 107];
+export const MIN_CLAWAGENTS_VERSION: [number, number, number] = [6, 20, 108];
 export const MAX_CLAWAGENTS_VERSION: [number, number, number] = [7, 0, 0];
 export const MIN_CLAWAGENTS_VERSION_STR = MIN_CLAWAGENTS_VERSION.join(".");
 
@@ -97,6 +97,17 @@ const DEP_PROBE_SCRIPT = [
   "print('skills_exclude' in inspect.signature(create_claw_agent).parameters)",
 ].join("\n");
 
+// The bridge validates real imports and the factory signature before serving.
+const METADATA_PROBE_SCRIPT = [
+  "import sys",
+  "from importlib.util import find_spec",
+  "from importlib.metadata import version",
+  "if not all(find_spec(m) for m in ('fastapi','uvicorn','pydantic','pexpect','pyte','clawagents')): sys.exit(1)",
+  "print(sys.executable)",
+  "print(version('clawagents'))",
+  "print('deferred')",
+].join("\n");
+
 const DEP_PROBE_TIMEOUT_MS = 25_000;
 
 function interpretDepProbe(python: string, result: CapturedProcess): DepProbe {
@@ -126,7 +137,7 @@ function interpretDepProbe(python: string, result: CapturedProcess): DepProbe {
     ok: true,
     executable: lines[0],
     version: lines[1],
-    supportsSkillsExclude: lines[2] === "True",
+    supportsSkillsExclude: lines[2] === "deferred" ? undefined : lines[2] === "True",
     detail: lines.join("\n"),
   };
 }
@@ -138,7 +149,18 @@ function interpretDepProbe(python: string, result: CapturedProcess): DepProbe {
 export async function probeSidecarDeps(
   python: string,
   env?: NodeJS.ProcessEnv,
+  quick = false,
 ): Promise<DepProbe> {
+  if (quick) {
+    try {
+      const metadata = interpretDepProbe(python, await execCapture(python, ["-c", METADATA_PROBE_SCRIPT], {
+        timeout: DEP_PROBE_TIMEOUT_MS, env,
+      }));
+      if (!needsPipInstall(metadata)) return metadata;
+    } catch {
+      // Run the complete diagnostic below before deciding on any repair.
+    }
+  }
   try {
     const result = await execCapture(python, ["-c", DEP_PROBE_SCRIPT], {
       timeout: DEP_PROBE_TIMEOUT_MS,
@@ -316,6 +338,7 @@ async function installWithWritableFallbacks(
 }
 
 export type EnsureDepsOptions = {
+  quick?: boolean;
   /** Also upgrade other PATH Pythons below the floor (default true). */
   syncPathFloor?: boolean;
 };
@@ -329,7 +352,7 @@ export function ensureSidecarDeps(
   env?: NodeJS.ProcessEnv,
   opts?: EnsureDepsOptions,
 ): Promise<DepProbe> {
-  const key = python.trim() || python;
+  const key = JSON.stringify([python.trim(), Boolean(opts?.quick), opts?.syncPathFloor !== false]);
   const existing = ensureInFlight.get(key);
   if (existing) {
     return existing;
@@ -349,7 +372,7 @@ async function ensureSidecarDepsOnce(
   env?: NodeJS.ProcessEnv,
   opts?: EnsureDepsOptions,
 ): Promise<DepProbe> {
-  let probe = await probeSidecarDeps(python, env);
+  let probe = await probeSidecarDeps(python, env, opts?.quick);
   output.appendLine(
     `Deps probe: ok=${probe.ok} version=${probe.version || "?"} skills_exclude=${probe.supportsSkillsExclude}`,
   );
@@ -408,9 +431,10 @@ async function ensureSidecarDepsOnce(
       };
     }
     if (probe.supportsSkillsExclude === false) {
-      output.appendLine(
-        "Warning: installed clawagents still lacks skills_exclude — extension will degrade gracefully.",
-      );
+      return {
+        ok: false,
+        detail: "The installed clawagents factory still lacks skills_exclude. Check the Python path and run ClawAgents Doctor.",
+      };
     }
     void vscode.window.showInformationMessage(
       `ClawAgents Python ready (${probe.version || "ok"}) on ${python}`,

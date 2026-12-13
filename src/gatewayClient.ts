@@ -528,10 +528,10 @@ export class GatewayClient {
   }
 
   regenerate(chatId: string) {
-    return requestJson<{ ok: boolean; task?: string; chat_id?: string }>(
+    return requestJson<{ ok: boolean; task?: string; chat_id?: string; revision?: string }>(
       this.requireHandle(),
       "POST",
-      `/chats/${encodeURIComponent(chatId)}/regenerate`,
+      `/chats/${encodeURIComponent(chatId)}/retry-preview`,
     );
   }
 
@@ -770,6 +770,7 @@ export class GatewayClient {
     images?: Array<{ data: string; media_type: string }>,
     files?: Array<{ data: string; media_type: string; name: string }>,
     modelRoute?: ModelRoute,
+    retryRevision?: string,
   ): Promise<string | undefined> {
     const handle = this.requireHandle();
     const enableContextObservatory =
@@ -778,6 +779,7 @@ export class GatewayClient {
       task,
       chat_id: chatId,
       session_id: chatId,
+      retry_revision: retryRevision,
       lane: "main",
       mode,
       model: model || undefined,

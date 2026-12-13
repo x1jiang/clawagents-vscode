@@ -535,7 +535,7 @@ export type WebviewToHost =
   | { type: "reorder_chat_groups"; groupIds: string[] }
   | { type: "move_chats_to_group"; chatIds: string[]; groupId: string | null }
   | { type: "search_chats"; query: string }
-  | { type: "regenerate" }
+  | { type: "regenerate"; chatId?: string }
   | { type: "set_mode"; mode: AgentMode }
   | { type: "set_interaction"; interaction: InteractionStyle }
   | { type: "set_goal"; goal: boolean }
@@ -663,7 +663,7 @@ export type WebviewToHost =
     };
 
 const NO_PAYLOAD_MESSAGES = new Set([
-  "ready", "clear", "new_chat", "deselect_chat", "regenerate", "pick_attach_files",
+  "ready", "clear", "new_chat", "deselect_chat", "pick_attach_files",
   "clear_images", "clear_files", "compact_chat", "unlock_chat", "restart_sidecar", "select_python", "install_python_deps", "load_settings", "setup_local_gemma", "stop_local_gemma",
   "load_skills", "pick_skill_dir", "set_api_key", "clear_api_key", "load_diagnostics",
   "load_stats", "load_skill_usage", "clear_skill_usage", "load_harness_optimize", "cancel_harness_optimize", "rollback_harness_optimize", "bug_report_capture_screenshot", "load_older_chat", "load_query_index",
@@ -844,6 +844,8 @@ export function parseWebviewToHost(value: unknown): WebviewToHost | undefined {
         ? value as WebviewToHost : undefined;
     case "get_human_timing": case "get_conversation_timing": case "select_chat": case "delete_chat":
       return opaqueId(value.chatId) ? value as WebviewToHost : undefined;
+    case "regenerate":
+      return optionalOpaqueId(value.chatId) ? value as WebviewToHost : undefined;
     case "jump_to_query":
       return Number.isInteger(value.eventIndex) && Number(value.eventIndex) >= 0
         ? value as WebviewToHost : undefined;

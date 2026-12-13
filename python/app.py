@@ -35,11 +35,11 @@ from chats import (
     read_ui_events_page,
     run_chat_turn,
     search_chats,
-    truncate_after_last_user,
     truncate_to_prompt_index,
     _decide_by_mode,
 )
 from diagnostics import run_diagnostics
+from regeneration import retry_preview, stage_retry
 from conversation_timing import ConversationTimingStore
 from grants import GrantStore
 from mcp_loader import GRAPHIFY_READ_TOOLS, list_mcp_config
@@ -617,6 +617,7 @@ InteractionStyle = Literal["interactive", "auto"]
 
 class ChatBody(BaseModel):
     task: str
+    retry_revision: str | None = None
     session_id: str | None = None
     chat_id: str | None = None
     lane: str = "main"
@@ -1531,7 +1532,7 @@ def create_app() -> FastAPI:
         denied = _auth_or_401(request)
         if denied:
             return denied
-        meta = get_chat(chat_id)
+        meta = await asyncio.to_thread(get_chat, chat_id)
         if not meta:
             return JSONResponse({"error": "not found"}, status_code=404)
         running = _is_chat_running(chat_id)
@@ -1581,7 +1582,7 @@ def create_app() -> FastAPI:
         denied = _auth_or_401(request)
         if denied:
             return denied
-        if not get_chat(chat_id):
+        if not await asyncio.to_thread(get_chat_meta, chat_id):
             return JSONResponse({"error": "not found"}, status_code=404)
         return {"entries": await asyncio.to_thread(list_user_event_index, chat_id)}
 
@@ -1614,6 +1615,8 @@ def create_app() -> FastAPI:
         denied = _auth_or_401(request)
         if denied:
             return denied
+        if _is_chat_running(chat_id):
+            return JSONResponse({"error": "Stop the active turn before deleting"}, status_code=409)
         delete_chat(chat_id)
         return {"ok": True}
 
@@ -1631,21 +1634,19 @@ def create_app() -> FastAPI:
             return JSONResponse({"error": str(e)}, status_code=500)
 
     @app.post("/chats/{chat_id}/regenerate")
+    @app.post("/chats/{chat_id}/retry-preview")
     async def chats_regenerate(chat_id: str, request: Request):
         denied = _auth_or_401(request)
         if denied:
             return denied
-        events = read_ui_events(chat_id)
-        last_user = None
-        for ev in reversed(events):
-            if ev.get("kind") == "user":
-                last_user = ev.get("text")
-                break
-        if not last_user:
-            return JSONResponse({"error": "no user message"}, status_code=400)
-        truncate_after_last_user(chat_id)
-        # Client should re-POST /chat/stream with the text; we just prepare state.
-        return {"ok": True, "task": last_user, "chat_id": chat_id}
+        if _is_chat_running(chat_id):
+            return JSONResponse({"error": "A turn is already running"}, status_code=409)
+        try:
+            preview = await asyncio.to_thread(retry_preview, chat_id)
+        except (ValueError, FileNotFoundError):
+            return _bad_request("No stable user message to regenerate")
+        return {"ok": True, "task": preview["task"], "chat_id": chat_id,
+                "revision": preview["revision"]}
 
     @app.post("/permissions/{request_id}")
     async def resolve_permission(request_id: str, body: PermissionBody, request: Request):
@@ -1796,7 +1797,7 @@ def create_app() -> FastAPI:
             bad = _validate_chat_id(chat_id)
             if bad:
                 return bad
-            if not get_chat(chat_id):
+            if not await asyncio.to_thread(get_chat_meta, chat_id):
                 return Response(
                     status_code=404,
                     content=json.dumps({"error": "chat not found"}),
@@ -1842,7 +1843,7 @@ def create_app() -> FastAPI:
             bad = _validate_chat_id(body.chat_id)
             if bad:
                 return bad
-            if not get_chat(body.chat_id):
+            if not await asyncio.to_thread(get_chat_meta, body.chat_id):
                 return Response(
                     status_code=404,
                     content=json.dumps({"error": "chat not found"}),
@@ -1947,22 +1948,25 @@ def create_app() -> FastAPI:
         try:
             from clawagents.memory.hunk_watcher import get_watcher
 
-            result = get_watcher(str(WORKSPACE)).rewind_to_prompt(int(body.prompt_index))
-            if body.chat_id and result.get("ok"):
-                try:
-                    trunc = truncate_to_prompt_index(
-                        body.chat_id,
-                        int(body.prompt_index),
-                        user_text=str(result.get("truncate_to_user_text") or ""),
-                        message_count=result.get("message_count"),
-                    )
-                    result["conversation_truncated"] = trunc
-                except Exception as trunc_exc:  # noqa: BLE001
-                    result["conversation_truncated"] = {
-                        "ok": False,
-                        "error": str(trunc_exc),
-                    }
-            return {"ok": bool(result.get("ok")), **result}
+            watcher = get_watcher(str(WORKSPACE))
+            index = int(body.prompt_index)
+            if not body.chat_id:
+                return watcher.rewind_to_prompt(index)
+            if _is_chat_running(body.chat_id):
+                return {"ok": False, "error": "Stop the current turn before rewinding"}
+            snap = next((row for row in watcher.list_snapshots()
+                         if row["prompt_index"] == index and row.get("chat_id") == body.chat_id), None)
+            if not snap or not snap.get("turn_id"):
+                return {"ok": False, "error": "Snapshot has no matching chat and turn"}
+            truncate_to_prompt_index(body.chat_id, index, turn_id=snap["turn_id"], validate_only=True)
+            result = watcher.rewind_to_prompt(
+                index, expected_chat_id=body.chat_id, expected_turn_id=snap["turn_id"],
+            )
+            if result.get("ok"):
+                result["conversation_truncated"] = truncate_to_prompt_index(
+                    body.chat_id, index, turn_id=snap["turn_id"],
+                )
+            return result
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
 
@@ -1977,13 +1981,25 @@ def create_app() -> FastAPI:
         event_queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=_SSE_QUEUE_MAX)
         loop = asyncio.get_running_loop()
         chat_id = body.chat_id or body.session_id
+        if body.retry_revision is not None:
+            if not chat_id or not body.retry_revision or (body.session_id and body.session_id != chat_id):
+                return _bad_request("Invalid retry target")
+            try:
+                preview = await asyncio.to_thread(retry_preview, chat_id)
+            except (OSError, ValueError):
+                return _bad_request("Retry target unavailable")
+            if (preview["revision"] != body.retry_revision or
+                    preview["task"].strip() != body.task.strip()):
+                return JSONResponse({"error": "The requested turn changed"}, status_code=409)
         if not chat_id:
             chat_id = create_chat(mode=body.mode)["id"]
         else:
             bad = _validate_chat_id(chat_id)
             if bad:
                 return bad
-            if not get_chat(chat_id):
+            if not await asyncio.to_thread(get_chat_meta, chat_id):
+                if body.retry_revision is not None:
+                    return JSONResponse({"error": "Chat no longer exists"}, status_code=404)
                 try:
                     create_chat(chat_id=chat_id, mode=body.mode)
                 except ValueError:
@@ -1991,6 +2007,8 @@ def create_app() -> FastAPI:
 
         # Register only after request validation. From this point ownership is
         # transferred to _run(), whose finally block always unregisters it.
+        if _is_chat_running(chat_id):
+            return JSONResponse({"error": "A turn is already running"}, status_code=409)
         cancel_ev = threading.Event()
         run_id = _register_run(cancel_ev, chat_id=chat_id)
 
@@ -2151,7 +2169,7 @@ def create_app() -> FastAPI:
             }.get(decision, PlanApprovalAction.REJECT)
             return PlanApprovalDecision(action, comment=comment or "")
 
-        def run_agent() -> dict[str, Any]:
+        def run_agent(draft=None) -> dict[str, Any]:
             """Run the agent turn on a private event loop in this worker thread.
 
             The loop/task pair is registered so POST /cancel can cancel the
@@ -2210,6 +2228,7 @@ def create_app() -> FastAPI:
                         files=body.files,
                         run_id=run_id,
                         attach_run_context=_attach_ctx,
+                        **({"retry": draft} if draft is not None else {}),
                     )
                 )
                 # Attach the task canceller to the pre-registered run. If
@@ -2235,7 +2254,13 @@ def create_app() -> FastAPI:
                     "conversation_timing",
                     _conversation_timing.snapshot(get_chat_meta(chat_id) or {"id": chat_id}),
                 )
-                result = await asyncio.to_thread(run_agent)
+                def run_with_history():
+                    if body.retry_revision is None:
+                        return run_agent()
+                    with stage_retry(chat_id, body.retry_revision, body.task) as draft:
+                        return run_agent(draft)
+
+                result = await asyncio.to_thread(run_with_history)
                 if cancel_ev.is_set():
                     sse("error", {"error": "cancelled"})
                     record_turn(error=True)
@@ -2256,7 +2281,8 @@ def create_app() -> FastAPI:
                     )
             except asyncio.CancelledError:
                 record_turn(error=True)
-                append_ui_event(chat_id, {"kind": "status", "text": "Cancelled"})
+                if body.retry_revision is None:
+                    append_ui_event(chat_id, {"kind": "status", "text": "Cancelled"})
                 sse("error", {"error": "cancelled"})
             except Exception as exc:  # noqa: BLE001
                 traceback.print_exc()

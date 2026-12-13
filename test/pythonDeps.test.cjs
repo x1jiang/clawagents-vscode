@@ -151,3 +151,22 @@ test("concurrent dependency checks share one in-flight promise", async () => {
   assert.strictEqual(first, second);
   assert.equal((await first).ok, true);
 });
+
+test("startup defers imports on healthy metadata and diagnoses a failed fast check", async () => {
+  const fakePython = path.join(tempDir, "metadata-python");
+  fs.writeFileSync(fakePython, `#!/bin/sh
+case "$*" in
+  *"find_spec"*)
+    if [ "$BROKEN" = 1 ]; then exit 1; fi
+    printf '/fake/python\\n${floor}\\ndeferred\\n'
+    ;;
+  *) printf '/fake/python\\n${floor}\\nFalse\\n' ;;
+esac
+`, { mode: 0o755 });
+  const fast = await deps.probeSidecarDeps(fakePython, {}, true);
+  assert.equal(fast.supportsSkillsExclude, undefined);
+  assert.equal(deps.needsPipInstall(fast), false);
+  const diagnostic = await deps.probeSidecarDeps(fakePython, { BROKEN: "1" }, true);
+  assert.equal(diagnostic.supportsSkillsExclude, false);
+  assert.equal(deps.needsPipInstall(diagnostic), true);
+});

@@ -33,6 +33,8 @@ def _check_dependencies() -> None:
         ("fastapi", "fastapi"),
         ("uvicorn", "uvicorn"),
         ("pydantic", "pydantic"),
+        ("pexpect", "pexpect"),
+        ("pyte", "pyte"),
     ):
         try:
             __import__(mod)
@@ -50,6 +52,11 @@ def _check_dependencies() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+    import inspect
+    from clawagents.agent import create_claw_agent
+
+    if "skills_exclude" not in inspect.signature(create_claw_agent).parameters:
+        sys.exit("Incompatible clawagents package. Upgrade to a version with skills_exclude.")
 
 
 def _maybe_patch_legacy_gemini() -> None:

@@ -284,6 +284,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
   private autoApprove: AutoApprove = DEFAULT_AUTO_APPROVE;
   /** Run ownership and follow-up queues are isolated by conversation. */
   private readonly runs = new ThreadRunCoordinator<QueuedTurn>();
+  private pendingRetries?: Set<string>;
   /** Last authoritative non-secret model route for each conversation. */
   private readonly modelRoutes = new Map<string, ModelRoute>();
   /** Coalesce concurrent first sends before a brand-new chat has an id. */
@@ -2213,41 +2214,33 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
         }
         break;
       }
-      case "regenerate":
-        if (!this.chatId) {
-          this.post({
-            type: "status",
-            message: "Nothing to regenerate — send a message first.",
-          });
+      case "regenerate": {
+        const chatId = msg.chatId ?? this.chatId;
+        if (!chatId || this.chatId !== chatId) break;
+        const pending = this.pendingRetries ??= new Set<string>();
+        if (pending.has(chatId)) break;
+        if (this.runs.isActive(chatId) || this.runs.isCancelling(chatId)) {
+          this.post({ type: "status", message: "Stop the current run before regenerating.", chatId });
           break;
         }
-        if (this.runs.isActive(this.chatId)) {
-          this.post({
-            type: "status",
-            message: "Stop the current run before regenerating.",
-          });
-          break;
-        }
+        const settings = this.currentTurnSettings();
+        const route = this.modelRoutes.get(chatId);
+        pending.add(chatId);
         try {
-          const res = await this.gateway.regenerate(this.chatId);
-          if (!res.task) {
-            this.post({
-              type: "status",
-              message: "No prior user message to regenerate.",
-            });
-            break;
+          const res = await this.gateway.regenerate(chatId);
+          if (this.chatId !== chatId) break;
+          if (!res.ok || res.chat_id !== chatId || !res.revision || !res.task?.trim()) {
+            throw new Error("Could not identify the previous turn. Reload the chat and try again.");
           }
-          // Sync webview to truncated history before re-running.
-          const chat = await this.gateway.getChat(this.chatId, { tail: 400 });
-          await this.postChatRestore(this.chatId, chat);
-          await this.runTask(res.task, false, this.chatId);
+          await this.runTask(res.task, false, chatId, undefined, settings, route,
+            0, { images: [], files: [] }, res.revision);
         } catch (err) {
-          this.post({
-            type: "error",
-            message: err instanceof Error ? err.message : String(err),
-          });
+          this.post({ type: "error", chatId, message: err instanceof Error ? err.message : String(err) });
+        } finally {
+          pending.delete(chatId);
         }
         break;
+      }
       case "set_mode":
         this.mode = msg.mode;
         if (this.mode === "read_only") {
@@ -4083,6 +4076,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
     modelRouteOverride?: ModelRoute,
     unassignedInputMs = 0,
     queuedAttachments?: ClaimedAttachments,
+    retryRevision?: string,
   ): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) {
@@ -4093,6 +4087,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
     if (requestedChatId && (
       this.runs.isActive(requestedChatId) || this.runs.isCancelling(requestedChatId)
     )) {
+      if (retryRevision) return;
       const queueLength = this.runs.enqueue(requestedChatId, {
         text: trimmed,
         chatId: requestedChatId,
@@ -4160,8 +4155,10 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
 
     // Chat creation and navigation are asynchronous, so re-check ownership
     // after the stable id is known. Concurrent first sends converge here.
+    if (retryRevision && (this.chatId !== runChatId || requestedChatId !== runChatId)) return;
     const run = this.runs.start(runChatId);
     if (!run) {
+      if (retryRevision) return;
       const queueLength = this.runs.enqueue(runChatId, {
         text: trimmed,
         chatId: runChatId,
@@ -4179,6 +4176,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const signal = run.controller.signal;
+    let retryError: string | undefined;
     const userEcho = {
       type: "user_echo",
       text: trimmed,
@@ -4251,6 +4249,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
             }
             // Tag every event with the originating chatId so the webview
             // can route it to the correct conversation thread.
+            if (retryRevision && ev.type === "error") retryError = ev.message;
             const tagged = { ...ev, chatId: runChatId } as HostToWebview;
             this.rememberLiveRunEvent(runChatId, tagged);
 
@@ -4305,6 +4304,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
         images,
         files,
         modelRoute,
+        retryRevision,
       );
       if (newId) {
         // Completing a background run must never pull the UI away from the
@@ -4326,9 +4326,11 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
             chatId: runChatId,
           });
         } else {
+          const message = err instanceof Error ? err.message : String(err);
+          if (retryRevision) retryError = message;
           const errorEvent = {
             type: "error",
-            message: err instanceof Error ? err.message : String(err),
+            message,
             chatId: runChatId,
           } as HostToWebview;
           this.rememberLiveRunEvent(runChatId, errorEvent);
@@ -4347,6 +4349,13 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
         return;
       }
       this.post({ type: "thread_run_state", chatId: runChatId, running: false });
+      // Reload the committed pair after a retry, including failures and cancellations.
+      if (retryRevision && this.chatId === runChatId && !this.runs.isActive(runChatId)) {
+        await this.restoreCurrentChat();
+        if (retryError && this.chatId === runChatId && !this.runs.isActive(runChatId)) {
+          this.post({ type: "status", chatId: runChatId, message: "⚠ " + retryError });
+        }
+      }
       // A job the turn detached is now unattended: the run's event stream is
       // closed, so polling is the only thing that will notice it finishing.
       void this.refreshJobs();
