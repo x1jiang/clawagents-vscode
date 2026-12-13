@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import inspect
 import os
@@ -672,14 +673,18 @@ def get_chat_meta(chat_id: str) -> dict[str, Any] | None:
     # the workspace's current model route.
     meta = _migrate_model_route(meta, meta_path)
     try:
-        has_ui_events = chat_ui_log_path(chat_id).stat().st_size > 0
+        stat = chat_ui_log_path(chat_id).stat()
+        has_ui_events = stat.st_size > 0
+        revision = ":".join(map(str, _log_revision(stat)))
     except FileNotFoundError:
         has_ui_events = False
+        revision = "empty"
     except OSError:
         # Be conservative: an unreadable log must never make an existing
         # conversation look empty and therefore eligible for reuse.
         has_ui_events = True
-    return {**meta, "has_ui_events": has_ui_events}
+        revision = None
+    return {**meta, "has_ui_events": has_ui_events, "events_revision": revision}
 
 
 def _cost_events(chat_id: str) -> Iterator[dict[str, Any]]:
@@ -1063,8 +1068,21 @@ def append_ui_event(chat_id: str, event: dict[str, Any], *, log_path: Path | Non
     ensure_dirs()
     path = log_path or chat_ui_log_path(chat_id)
     timestamp = now_ts()
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"ts": timestamp, **event}, default=str) + "\n")
+    row = {"ts": timestamp, **event}
+    payload = (json.dumps(row, default=str) + "\n").encode()
+    with path.open("a+b") as stream:
+        before = os.fstat(stream.fileno())
+        # Never extend an index across an incomplete line.
+        if before.st_size:
+            stream.seek(before.st_size - 1)
+        complete = not before.st_size or stream.read(1) == b"\n"
+        stream.seek(0, os.SEEK_END)
+        # A partial final row must not swallow the next valid event.
+        stream.write(payload if complete else b"\n" + payload)
+        stream.flush()
+        after = os.fstat(stream.fileno())
+        if complete and after.st_size == before.st_size + len(payload):
+            _extend_indexes(path, before, after, row)
     return timestamp
 
 
@@ -1140,6 +1158,29 @@ def _remember_previews(path: Path, stream: BinaryIO, revision: tuple[int, ...],
         _PREVIEWS.move_to_end(path)
         if len(_PREVIEWS) > 4:
             _PREVIEWS.popitem(last=False)
+
+
+def _extend_indexes(path: Path, before: os.stat_result, after: os.stat_result,
+                    event: dict[str, Any]) -> None:
+    """Advance only the revision that immediately preceded our single append."""
+    with _PAGE_LOCK:
+        cached = _PAGE_INDEX.get(path)
+        if not cached or _log_revision(cached[0]) != _log_revision(before):
+            return
+        _, total, offsets = cached
+        if (total + 1) % _INDEX_STRIDE == 0:
+            offsets = [*offsets, after.st_size]
+        _PAGE_INDEX[path] = (after, total + 1, offsets)
+        previews = _PREVIEWS.get(path)
+        if not previews or previews[0] != _log_revision(before):
+            return
+        _, limit, entries = previews
+        if event.get("kind") == "user":
+            if len(entries) >= _PREVIEW_LIMIT or not isinstance(event.get("ts"), (int, float)):
+                _PREVIEWS.pop(path)
+                return
+            entries = [*entries, _user_preview(total, event, limit)]
+        _PREVIEWS[path] = (_log_revision(after), limit, entries)
 
 
 def _read_page(stream: BinaryIO, path: Path, size: int, end: int | None) -> tuple[int, list[dict[str, Any]]]:
@@ -1247,11 +1288,11 @@ def list_user_event_index(chat_id: str, *, preview_chars: int = 180) -> list[dic
 
 # Remember only a short query and its outcome per file. A failed substring
 # cannot match after the user types more characters around it.
-_SEARCH_RESULTS: OrderedDict[Path, tuple[tuple[int, ...], int, str, bool]] = OrderedDict()
+_SEARCH_RESULTS: OrderedDict[Path, tuple[tuple[int, ...], int | None, str, bool]] = OrderedDict()
 
 
-def _ui_log_contains(chat_id: str, needle: str, *, max_bytes: int = 512_000) -> bool:
-    """Search the bounded prefix of the current file revision."""
+def _ui_log_contains(chat_id: str, needle: str, *, max_bytes: int | None = None) -> bool:
+    """Stream the entire transcript unless the caller explicitly limits the byte range."""
     needle_l = needle.lower()
     try:
         path = chat_ui_log_path(chat_id)
@@ -1268,9 +1309,13 @@ def _ui_log_contains(chat_id: str, needle: str, *, max_bytes: int = 512_000) -> 
             found = False
             decode = json.JSONDecoder().decode
             for line in f:
-                read += len(line) if line.isascii() else len(line.encode("utf-8"))
-                if read > max_bytes:
-                    break
+                if max_bytes is not None:
+                    read += len(line) if line.isascii() else len(line.encode("utf-8"))
+                    if read > max_bytes:
+                        break
+                # An unescaped ASCII line can be rejected before parsing JSON.
+                if line.isascii() and "\\" not in line and needle_l not in line.lower():
+                    continue
                 line = line.strip()
                 if not line:
                     continue
@@ -1299,14 +1344,17 @@ def _ui_log_contains(chat_id: str, needle: str, *, max_bytes: int = 512_000) -> 
 def search_chats(
     query: str,
     *,
-    max_chats: int = 200,
+    max_chats: int | None = None,
     max_hits: int = 50,
 ) -> list[dict[str, Any]]:
     q = query.lower().strip()
     if not q:
         return list_chats()[:max_hits]
     hits: list[dict[str, Any]] = []
-    for meta in list_chats()[: max(1, max_chats)]:
+    candidates = list_chats()
+    if max_chats is not None:
+        candidates = candidates[:max(1, max_chats)]
+    for meta in candidates:
         blob = (meta.get("title") or "").lower()
         if q in blob or _ui_log_contains(str(meta["id"]), q):
             hits.append(meta)
@@ -1473,6 +1521,11 @@ _SESSION_UNLOCK_NOTE = (
 )
 
 
+# Hold only revision metadata and a digest, never a second copy of session text.
+_CLEAN_MEMORY: OrderedDict[Path, tuple[tuple[int, ...], bytes]] = OrderedDict()
+_MEMORY_LOCK = Lock()
+
+
 def sanitize_session_memory_file(chat_id: str, *, memory: Path | None = None) -> int:
     """Scrub prior-turn [System] stop/rethink directives and tool-lock claims from session JSONL."""
     from paths import safe_id
@@ -1480,14 +1533,21 @@ def sanitize_session_memory_file(chat_id: str, *, memory: Path | None = None) ->
     ensure_dirs()
     cid = safe_id(chat_id, kind="chat_id")
     mem = memory or SESSIONS_MEMORY_DIR / f"{cid}.jsonl"
-    if not mem.exists():
-        return 0
     try:
-        raw = mem.read_text(encoding="utf-8")
-    except OSError:
-        return 0
-    lines = [ln for ln in raw.splitlines() if ln.strip()]
-    if not lines:
+        with mem.open("rb") as stream:
+            revision = _log_revision(os.fstat(stream.fileno()))
+            with _MEMORY_LOCK:
+                cached = _CLEAN_MEMORY.get(mem)
+            if cached and cached[0] == revision:
+                return 0
+            raw = stream.read()
+        start = 0
+        if cached and cached[0][:2] == revision[:2] and cached[0][2] < len(raw):
+            size = cached[0][2]
+            if hashlib.sha256(memoryview(raw)[:size]).digest() == cached[1]:
+                start = size
+        lines = raw[start:].decode("utf-8").split("\n")
+    except (OSError, UnicodeError):
         return 0
     changed = 0
     out_lines: list[str] = []
@@ -1524,11 +1584,21 @@ def sanitize_session_memory_file(chat_id: str, *, memory: Path | None = None) ->
                 out_lines.append(json.dumps(obj, ensure_ascii=False))
                 continue
         out_lines.append(ln)
-    if changed:
-        try:
-            mem.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-        except OSError:
+    try:
+        if _log_revision(mem.stat()) != revision:
             return 0
+        if changed:
+            text = raw[:start].decode("utf-8") + "\n".join(out_lines)
+            atomic_write_text(mem, text if text.endswith("\n") else text + "\n")
+        elif raw.endswith(b"\n"):
+            digest = hashlib.sha256(raw).digest()
+            with _MEMORY_LOCK:
+                _CLEAN_MEMORY[mem] = (revision, digest)
+                _CLEAN_MEMORY.move_to_end(mem)
+                if len(_CLEAN_MEMORY) > 64:
+                    _CLEAN_MEMORY.popitem(last=False)
+    except OSError:
+        return 0
     return changed
 
 

@@ -260,6 +260,11 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
       return;
     }
     this.activeChatId = next;
+    this.pageGeneration = (this.pageGeneration ?? 0) + 1;
+    this.eventsHasMore = false;
+    this.eventsOffset = 0;
+    this.pendingPage = undefined;
+    this.pendingJump = undefined;
     this.postImagesPending();
     this.postFilesPending();
   }
@@ -276,6 +281,9 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
   private newChatPromise?: Promise<void>;
   /** Absolute UI-log offset of the oldest event currently shown (for load-older). */
   private eventsOffset = 0;
+  private pageGeneration = 0;
+  private pendingPage?: symbol;
+  private pendingJump?: symbol;
   private eventsHasMore = false;
   private mode: AgentMode;
   private interaction: InteractionStyle = "interactive";
@@ -660,6 +668,9 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
     if (this.chatId !== chatId) return;
     const modelRoute = modelRouteFromChat(chat);
     if (modelRoute) this.modelRoutes.set(chatId, modelRoute);
+    this.pageGeneration = (this.pageGeneration ?? 0) + 1;
+    this.pendingPage = undefined;
+    this.pendingJump = undefined;
     const events = (chat.events as Array<Record<string, unknown>>) || [];
     this.eventsOffset = Number(chat.events_offset ?? 0) || 0;
     this.eventsHasMore = Boolean(chat.events_has_more);
@@ -693,6 +704,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
       goal: this.goalMode,
       busy: this.runs.isActive(chatId) || Boolean(chat.running),
       sessionCostUsd: sessionCostFromChat(chat),
+      pageGeneration: this.pageGeneration,
       eventsOffset: this.eventsOffset,
       eventsTotal: Number(chat.events_total ?? events.length) || events.length,
       eventsHasMore: this.eventsHasMore,
@@ -816,7 +828,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
     }
     this.detachedChatPollers.add(chatId);
     this.post({ type: "thread_run_state", chatId, running: true });
-    let lastEventsTotal = -1;
+    let lastRevision: string | undefined;
     let failures = 0;
     const schedule = (delayMs: number): void => {
       this.detachedPollTimers.set(
@@ -837,14 +849,20 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
           this.detachedChatPollers.delete(chatId);
           return;
         }
-        const chat = await this.gateway.getChat(chatId, { tail: 400 });
-        failures = 0;
-        const stillRunning = Boolean(chat.running);
-        const eventsTotal = Number(chat.events_total ?? 0) || 0;
-        if (this.chatId === chatId && (eventsTotal !== lastEventsTotal || !stillRunning)) {
-          lastEventsTotal = eventsTotal;
-          await this.postChatRestore(chatId, chat);
+        const meta = await this.gateway.getChatMeta(chatId);
+        const revision = typeof meta.events_revision === "string" ? meta.events_revision : undefined;
+        let stillRunning = Boolean(meta.running);
+        // Poll background chats without transferring transcript contents. A
+        // missing revision means an older bridge, so refresh visible chats.
+        if (this.chatId === chatId && (!stillRunning || !revision || revision !== lastRevision)) {
+          const chat = await this.gateway.getChat(chatId, { tail: 400 });
+          stillRunning = Boolean(chat.running);
+          if (this.chatId === chatId && !this.runs.isActive(chatId)) {
+            await this.postChatRestore(chatId, chat);
+            lastRevision = revision;
+          }
         }
+        failures = 0;
         if (stillRunning) {
           schedule(DETACHED_POLL_INTERVAL_MS);
           return;
@@ -878,46 +896,67 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
     schedule(1000);
   }
 
-  private async loadOlderChatEvents(): Promise<void> {
-    if (!this.chatId || !this.eventsHasMore || this.eventsOffset <= 0) {
-      return;
+  private async loadOlderChatEvents(request: Extract<WebviewToHost, { type: "load_older_chat" }>): Promise<void> {
+    const chatId = this.chatId;
+    const before = this.eventsOffset;
+    const pageGeneration = this.pageGeneration;
+    if (!chatId || !this.eventsHasMore || before <= 0 || this.pendingPage || this.pendingJump ||
+        (request.chatId !== undefined && request.chatId !== chatId) ||
+        (request.before !== undefined && request.before !== before) ||
+        (request.pageGeneration !== undefined && request.pageGeneration !== pageGeneration)) return;
+    const token = this.pendingPage = Symbol();
+    const current = () => this.pendingPage === token && this.chatId === chatId &&
+      this.pageGeneration === pageGeneration && this.eventsOffset === before;
+    try {
+      const chat = await this.gateway.getChat(chatId, { before, tail: 400 });
+      if (!current()) return;
+      const events = (chat.events as Array<Record<string, unknown>>) || [];
+      const offset = Number(chat.events_offset ?? 0);
+      if (offset + events.length !== before) {
+        await this.restoreCurrentChat();
+        return;
+      }
+      this.eventsOffset = offset;
+      this.eventsHasMore = Boolean(chat.events_has_more);
+      this.post({
+        type: "prepend_items", chatId, pageGeneration, before,
+        items: eventsToItems(events, offset),
+        eventsOffset: offset,
+        eventsTotal: Number(chat.events_total ?? 0) || undefined,
+        eventsHasMore: this.eventsHasMore,
+      });
+    } catch (error) {
+      if (current()) throw error;
+    } finally {
+      if (this.pendingPage === token) this.pendingPage = undefined;
     }
-    const chat = await this.gateway.getChat(this.chatId, {
-      before: this.eventsOffset,
-      tail: 400,
-    });
-    const events = (chat.events as Array<Record<string, unknown>>) || [];
-    this.eventsOffset = Number(chat.events_offset ?? 0) || 0;
-    this.eventsHasMore = Boolean(chat.events_has_more);
-    this.post({
-      type: "prepend_items",
-      items: eventsToItems(events, this.eventsOffset),
-      eventsOffset: this.eventsOffset,
-      eventsTotal: Number(chat.events_total ?? 0) || undefined,
-      eventsHasMore: this.eventsHasMore,
-    });
   }
 
   private async jumpToQuery(eventIndex: number): Promise<void> {
     if (!this.chatId) return;
     const chatId = this.chatId;
-    const chat = await this.gateway.getChat(chatId, {
-      around: eventIndex,
-      tail: 240,
-    });
-    if (this.chatId !== chatId) return;
-    const events = (chat.events as Array<Record<string, unknown>>) || [];
-    this.eventsOffset = Number(chat.events_offset ?? 0) || 0;
-    this.eventsHasMore = Boolean(chat.events_has_more);
-    this.post({
-      type: "jump_to_query",
-      chatId,
-      targetEventIndex: eventIndex,
-      items: eventsToItems(events, this.eventsOffset),
-      eventsOffset: this.eventsOffset,
-      eventsTotal: Number(chat.events_total ?? events.length) || events.length,
-      eventsHasMore: this.eventsHasMore,
-    });
+    this.pendingPage = undefined;
+    const token = this.pendingJump = Symbol();
+    try {
+      const chat = await this.gateway.getChat(chatId, { around: eventIndex, tail: 240 });
+      if (this.chatId !== chatId || token !== this.pendingJump) return;
+      const events = (chat.events as Array<Record<string, unknown>>) || [];
+      this.eventsOffset = Number(chat.events_offset ?? 0) || 0;
+      this.eventsHasMore = Boolean(chat.events_has_more);
+      this.pageGeneration = (this.pageGeneration ?? 0) + 1;
+      this.post({
+        type: "jump_to_query", chatId, pageGeneration: this.pageGeneration,
+        targetEventIndex: eventIndex,
+        items: eventsToItems(events, this.eventsOffset),
+        eventsOffset: this.eventsOffset,
+        eventsTotal: Number(chat.events_total ?? 0) || undefined,
+        eventsHasMore: this.eventsHasMore,
+      });
+    } catch (error) {
+      if (this.pendingJump === token) throw error;
+    } finally {
+      if (this.pendingJump === token) this.pendingJump = undefined;
+    }
   }
 
   /** A turn is in flight — streaming here, or still running in the sidecar
@@ -2051,7 +2090,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
         break;
       case "load_older_chat":
         try {
-          await this.loadOlderChatEvents();
+          await this.loadOlderChatEvents(msg);
         } catch (err) {
           this.post({
             type: "error",
@@ -4085,7 +4124,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
     const turnSettings = settingsOverride ?? this.currentTurnSettings();
     const requestedChatId = chatId || this.chatId;
     if (requestedChatId && (
-      this.runs.isActive(requestedChatId) || this.runs.isCancelling(requestedChatId)
+      this.runs.isActive(requestedChatId) || this.runs.isCancelling(requestedChatId) || this.detachedChatPollers?.has(requestedChatId)
     )) {
       if (retryRevision) return;
       const queueLength = this.runs.enqueue(requestedChatId, {
@@ -4369,7 +4408,7 @@ export class ClawAgentsWebviewProvider implements vscode.WebviewViewProvider {
 
   /** Start one conversation's next turn when its current run has ended. */
   private drainQueueIfIdle(chatId: string): void {
-    if (this.runs.isActive(chatId) || this.runs.isCancelling(chatId)) {
+    if (this.runs.isActive(chatId) || this.runs.isCancelling(chatId) || this.detachedChatPollers?.has(chatId)) {
       return;
     }
     const next = this.runs.dequeue(chatId);

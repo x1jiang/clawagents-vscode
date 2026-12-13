@@ -64,8 +64,12 @@ export class SidecarHttpError extends Error {
 export function isChatNotFoundError(error: unknown, chatId: string): boolean {
   if (!(error instanceof Error)) return false;
   const detail = error as Partial<SidecarHttpError>;
-  return detail.statusCode === 404 && (detail.method === "GET" || detail.method === "PATCH")
-    && detail.pathName?.split("?")[0] === `/chats/${encodeURIComponent(chatId)}`;
+  const path = detail.pathName?.split("?")[0];
+  const target = `/chats/${encodeURIComponent(chatId)}`;
+  return detail.statusCode === 404 && (
+    (detail.method === "GET" && (path === target || path === target + "/meta")) ||
+    (detail.method === "PATCH" && path === target)
+  );
 }
 
 /** True for local sidecar transport failures that mean "restart me". */
