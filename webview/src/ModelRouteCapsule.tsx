@@ -13,6 +13,7 @@ type EffortOption = {
 };
 
 const COMMON_OPENAI_MODELS = [
+  "gpt-6.3-astra",
   "gpt-6.2-astra",
   "gpt-6.2-sol",
   "gpt-6.2-astra-healthcare",

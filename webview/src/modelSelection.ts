@@ -8,7 +8,7 @@ export function modelSupportsFastMode(model: string, provider: string, baseUrl: 
   if (
     ["auto", "openai", "profile:openai"].includes(prov)
     && (!endpoint || endpoint === "https://api.openai.com/v1")
-    && /^(?:gpt-6-(?:astra|sol|luna)|gpt-6\.1-(?:sol|terra)|gpt-6\.2-(?:astra|sol)|gpt-5\.6(?:-(?:sol|terra|luna))?)(?:-\d{4}-\d{2}-\d{2})?$/.test(m)
+    && /^(?:gpt-6-(?:astra|sol|luna)|gpt-6\.1-(?:sol|terra)|gpt-6\.2-(?:astra|sol)|gpt-6\.3-astra|gpt-5\.6(?:-(?:sol|terra|luna))?)(?:-\d{4}-\d{2}-\d{2})?$/.test(m)
   ) {
     return true;
   }

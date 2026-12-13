@@ -401,7 +401,7 @@ def _supports_direct_openai_fast(model: str, provider: str, base_url: str = "") 
     if endpoint and endpoint != "https://api.openai.com/v1":
         return False
     return bool(re.fullmatch(
-        r"(?:gpt-6-(?:astra|sol|luna)|gpt-6\.1-(?:sol|terra)|gpt-6\.2-(?:astra|sol)|gpt-5\.6(?:-(?:sol|terra|luna))?)"
+        r"(?:gpt-6-(?:astra|sol|luna)|gpt-6\.1-(?:sol|terra)|gpt-6\.2-(?:astra|sol)|gpt-6\.3-astra|gpt-5\.6(?:-(?:sol|terra|luna))?)"
         r"(?:-\d{4}-\d{2}-\d{2})?", model.strip().lower(),
     ))
 

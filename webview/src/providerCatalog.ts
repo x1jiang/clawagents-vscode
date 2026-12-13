@@ -71,6 +71,7 @@ export const FALLBACK_PROVIDERS: Provider[] = [
     name: "OpenAI",
     models: [
       { id: PREFERRED_OPENAI_MODEL, label: "GPT-6.1 Terra" },
+      { id: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
       { id: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
       { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
       { id: "gpt-6.2-astra-healthcare", label: "GPT-6.2 Astra Healthcare" },

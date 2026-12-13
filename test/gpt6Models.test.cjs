@@ -221,12 +221,30 @@ test("GPT-6.2 Astra, Sol, and Healthcare models support reasoning, Responses rou
   assert(!selection.modelSupportsEffort("gpt-audio-1.5"));
   assert(!selection.modelSupportsEffort("gpt-6-audio"));
   assert(!selection.modelSupportsEffort("gpt-6.2-tts"));
-  // Future GPT-6.3+ reasoning models align effort options (no none, with max) and Responses routing.
-  assert(selection.modelSupportsEffort("gpt-6.3-astra"));
-  assert.deepEqual(selection.effortOptionsForModel("gpt-6.3-astra").map(o => o.value), ["low", "medium", "high", "xhigh", "max"]);
-  assert.equal(selection.compatibleEffortForModel("gpt-6.3-astra", "none"), "low");
-  assert(selection.modelRequiresResponsesForTools("gpt-6.3-astra", "openai"));
   // Delimiter-bounded media token checks must not false-negative on substrings.
   assert(selection.modelSupportsEffort("gpt-6-watts"));
   assert(selection.modelSupportsEffort("gpt-6.2-pilgrimage"));
+});
+
+test("GPT-6.3 Astra picker, direct Fast mode, routing and token prices", () => {
+  const id = "gpt-6.3-astra";
+  const models = catalog.FALLBACK_PROVIDERS.find(p => p.id === "openai").models;
+  assert.equal(models[0].id, "gpt-6.1-terra");
+  assert.equal(models.find(m => m.id === id)?.label, "GPT-6.3 Astra");
+  assert.equal(context.contextWindowFor(id), 1_050_000);
+  assert(selection.modelSupportsFastMode(id, "openai", ""));
+  assert(selection.modelSupportsFastMode(id + "-2026-12-10", "auto", "https://api.openai.com/v1/"));
+  assert(!selection.modelSupportsFastMode(id, "openai", "https://proxy.example.test/v1"));
+  assert(!selection.modelSupportsFastMode(id + "-preview", "openai", ""));
+  assert.equal(pricing.estimateCostUsd(id, 1000, 100, undefined, "bedrock"), null);
+  for (const [tokens, cost] of [[100_000, .84], [272_000, 2.216], [272_001, 4.232016], [300_000, 4.68]]) {
+    for (const fast of [false, true]) {
+      const usd = pricing.estimateCostUsd(id, tokens, 10_000, undefined, "openai", 50_000, 10_000, fast);
+      assert(Math.abs(usd - cost * (fast ? 2 : 1)) < 1e-10);
+    }
+  }
+  assert(selection.modelSupportsEffort("gpt-6.3-astra"));
+  assert.deepEqual(selection.effortOptionsForModel("gpt-6.3-astra").map(o => o.value), ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(selection.compatibleEffortForModel("gpt-6.3-astra", "none"), "low");
+  assert(selection.modelRequiresResponsesForTools(id, "openai"));
 });
