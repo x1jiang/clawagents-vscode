@@ -8354,7 +8354,7 @@ export function App() {
                   onUserMessageMount={handleUserMessageMount}
                   onRegenerate={
                     !busy && item.kind === "assistant" && !items.slice(absoluteIndex + 1).some((next) => next.kind === "assistant")
-                      ? () => post({ type: "regenerate" })
+                      ? () => post({ type: "regenerate", chatId })
                       : undefined
                   }
                   showStreamingCursor={

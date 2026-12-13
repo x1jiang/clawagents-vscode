@@ -163,7 +163,7 @@ def test_fused_validation_failure_keeps_changed_file_signal(payload, changed):
 def test_cost_backfill_preserves_per_request_rates_and_explicit_zero(monkeypatch, tmp_path):
     monkeypatch.setattr(chats, "chat_meta_path", lambda _: tmp_path / "metadata.json")
     monkeypatch.setattr(chats, "load_settings", lambda: {"model": "gpt-6.3-astra"})
-    monkeypatch.setattr(chats, "read_ui_events", lambda _: [
+    monkeypatch.setattr(chats, "_cost_events", lambda _: [
         {"kind": "done", "usage": {"prompt_tokens": 300_000, "run_cost_usd": 2.4}},
         {"kind": "done", "usage": {"prompt_tokens": 500, "run_cost_usd": 0}},
         {"kind": "done", "usage": {"prompt_tokens": 1000, "fast_mode": True}},

@@ -136,3 +136,40 @@ test("superseded chat searches cannot overwrite newer results after startup or f
     assert.deepEqual(posted.map(msg => msg.chats[0].id), ["new"]);
   }
 });
+
+for (const scenario of ["switch", "wrong response", "repeat"]) {
+  test("Regenerate retains ownership during preview: " + scenario, async () => {
+    const { provider, calls } = fixture();
+    const route = { provider: "openai", model: "gpt-6.3-astra", fast_mode: true };
+    provider.modelRoutes.set("chat_saved", route);
+    provider.runs.isCancelling = () => false;
+    provider.currentTurnSettings = () => ({ mode: "ask" });
+    let resume;
+    provider.gateway.regenerate = id => {
+      calls.push(id);
+      return new Promise(resolve => { resume = resolve; });
+    };
+    provider.runTask = async (...args) => calls.push(args);
+    const click = { type: "regenerate", chatId: "chat_saved" };
+    const first = provider.handleMessage(click);
+    await provider.handleMessage(click);
+    if (scenario === "switch") provider.chatId = "chat_other";
+    provider.modelRoutes.delete("chat_saved");
+    resume({ ok: true, chat_id: scenario === "wrong response" ? "chat_other" : "chat_saved",
+      task: "original", revision: "rev" });
+    await first;
+    if (scenario === "switch") await provider.handleMessage(click);
+    assert.deepEqual(calls, scenario === "repeat" ? ["chat_saved",
+      ["original", false, "chat_saved", undefined, { mode: "ask" }, route, 0,
+       { images: [], files: [] }, "rev"]] : ["chat_saved"]);
+    assert.equal(provider.pendingRetries.size, 0);
+  });
+}
+
+test("Regenerate cannot become a queued plain prompt when a regular send wins", async () => {
+  const { provider } = fixture();
+  provider.runs.isActive = () => true;
+  provider.runs.enqueue = () => assert.fail("retry was queued");
+  await provider.runTask("task", false, "chat_saved", undefined, {mode: "ask"},
+    undefined, 0, { images: [], files: [] }, "rev");
+});

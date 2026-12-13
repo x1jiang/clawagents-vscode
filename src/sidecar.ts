@@ -62,10 +62,14 @@ async function findFreePort(): Promise<number> {
   });
 }
 
-function waitForHealth(baseUrl: string, token: string, timeoutMs: number): Promise<void> {
+function waitForHealth(baseUrl: string, token: string, timeoutMs: number, exited: () => boolean): Promise<void> {
   const started = Date.now();
   return new Promise((resolve, reject) => {
     const tryOnce = () => {
+      if (exited()) {
+        reject(new Error("Sidecar stopped before it was ready"));
+        return;
+      }
       const req = http.get(
         `${baseUrl}/health`,
         { headers: { Authorization: `Bearer ${token}` }, timeout: 2000 },
@@ -241,7 +245,7 @@ export class SidecarManager {
     this.startGeneration.assertCurrent(generation);
   }
 
-  private async doStart(generation: number): Promise<SidecarHandle> {
+  private async doStart(generation: number, fullProbe = false): Promise<SidecarHandle> {
     void this.stopChild();
 
     const python = await this.resolvePythonRuntime();
@@ -252,6 +256,7 @@ export class SidecarManager {
     // PATH floor sync stays on Install/Doctor/activation (see extension.ts).
     const probe = await ensureSidecarDeps(python, this.output, curatedProcessEnv(), {
       syncPathFloor: false,
+      quick: !fullProbe,
     });
     this.assertCurrentStart(generation);
     this.output.appendLine(`Python probe (${python}): ${probe.ok ? "ok" : "FAILED"}`);
@@ -389,13 +394,18 @@ export class SidecarManager {
     const baseUrl = `http://127.0.0.1:${port}`;
     try {
       // Remote hosts can be slow on first import; allow more time.
-      await waitForHealth(baseUrl, token, 30_000);
+      await waitForHealth(baseUrl, token, 30_000, () => this.child !== spawned);
     } catch (err) {
       const tail = this.lastLog.trim().split("\n").slice(-12).join("\n");
       void this.terminateChild(spawned);
       if (this.child === spawned) {
         this.child = undefined;
         this.handle = undefined;
+      }
+      this.assertCurrentStart(generation);
+      if (!fullProbe && exitCode != null && probe.supportsSkillsExclude === undefined) {
+        this.output.appendLine("Early bridge exit. Checking imports before one restart.");
+        return this.doStart(generation, true);
       }
       const base = err instanceof Error ? err.message : String(err);
       throw new Error(
