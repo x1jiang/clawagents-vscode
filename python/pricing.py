@@ -62,6 +62,7 @@ PRICES: dict[str, PriceTuple] = {
     "claude-fable-5-2": (8.0, 40.0, 0.2, 10.0),
     "claude-mythos-5-2": (8.0, 40.0, 0.2, 10.0),
     "claude-fable-5-1": (10.0, 50.0, 0.25, 12.5),
+    "claude-opus-5-6": (4.0, 20.0, 0.2, 5.0),
     "claude-opus-5-5": (4.0, 20.0, 0.2, 5.0),
     "claude-opus-5": (5.0, 25.0, 0.5, 6.25),
     "claude-opus-4": (5.0, 25.0, 0.5, 6.25),
@@ -69,6 +70,7 @@ PRICES: dict[str, PriceTuple] = {
     "claude-opus-4-6": (5.0, 25.0, 0.5, 6.25),
     "claude-opus-4-7": (5.0, 25.0, 0.5, 6.25),
     "claude-opus-4-8": (5.0, 25.0, 0.5, 6.25),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.1, 2.5),
     "claude-sonnet-5-5": (2.0, 10.0, 0.1, 2.5),
     "claude-sonnet-4": (3.0, 15.0, 0.3, 3.75),
     "claude-sonnet-4-5": (3.0, 15.0, 0.3, 3.75),
@@ -79,14 +81,11 @@ PRICES: dict[str, PriceTuple] = {
     "claude-haiku-4-5": (1.0, 5.0, 0.1, 1.25),
     "claude-haiku-4-5-20251001": (1.0, 5.0, 0.1, 1.25),
     # Gemini (approx; standard paid tier — cache rates when reported)
-    # 4 Hydrogen (GA 2026-11-12): $1.50/$7.50 ($0.075 cache read) flat across 1M.
+    "gemini-helium": (1.5, 7.5, 0.075, 1.875),
+    "gemini-4-neon": (3, 15, 0.15, 3.75),
     "gemini-4-hydrogen": (1.5, 7.5, 0.075, 1.875),
-    # 4 Argon / 4 Carbon intro $2.00/$10.00 ($0.10 cache read) through 2026-11-30.
-    # The pricing page on 2026-11-11 lists $4.00/$20.00 ($0.20 cache read) from
-    # 2026-12-01 for both — update these rows then.
-    "gemini-4-carbon": (2.0, 10.0, 0.1, 2.5),
-    # 3.8 / 3.7 / 3.6 Flash intro $0.75/$3.75 through 2026-12-31, then $1.50/$7.50.
-    "gemini-4-argon": (2.0, 10.0, 0.1, 2.5),
+    "gemini-4-carbon": (4.0, 20.0, 0.2, 5.0),
+    "gemini-4-argon": (4.0, 20.0, 0.2, 5.0),
     "gemini-4": (2.0, 10.0, 0.1, 2.5),
     # Meta Model API — hosted Muse (https://dev.meta.ai/docs/pricing-rate-limits).
     # Meta publishes no cache-write rate, so writes are estimated at the full
@@ -100,9 +99,9 @@ PRICES: dict[str, PriceTuple] = {
     "muse-spark-1.1": (1.25, 4.25, 0.15, 1.25),
     # Up to 200K input; over that the whole request is billed at 3x (below).
     "muse-ember-1.0": (0.10, 0.50, 0.004, 0.10),
-    "gemini-3.8-flash": (0.75, 3.75, 0.075, 0.9375),
-    "gemini-3.7-flash": (0.75, 3.75, 0.075, 0.9375),
-    "gemini-3.6-flash": (0.75, 3.75, 0.075, 0.9375),
+    "gemini-3.8-flash": (1.5, 7.5, 0.15, 1.875),
+    "gemini-3.7-flash": (1.5, 7.5, 0.15, 1.875),
+    "gemini-3.6-flash": (1.5, 7.5, 0.15, 1.875),
     "gemini-3.5-flash": (1.5, 9.0, 0.15, 1.875),
     "gemini-3.5-flash-lite": (0.3, 2.5, 0.03, 0.375),
     "gemini-3.1-pro-preview": (2.0, 12.0, 0.2, 2.5),
@@ -278,14 +277,13 @@ def _normalize_rates(raw: tuple[float, ...] | None) -> PriceTuple | None:
 def _lookup_table(table: dict[str, PriceTuple], key: str) -> PriceTuple | None:
     if key in table:
         return _normalize_rates(table[key])
-    best: PriceTuple | None = None
-    best_len = -1
-    for prefix, rates in table.items():
-        if key.startswith(prefix + "-") or key.startswith(prefix + "_"):
-            if len(prefix) > best_len:
-                best = _normalize_rates(rates)
-                best_len = len(prefix)
-    return best
+    # A snapshot can only match at a suffix delimiter. Try longest first.
+    for i in range(len(key) - 1, 0, -1):
+        if key[i] in "-_":
+            rates = table.get(key[:i])
+            if rates is not None:
+                return _normalize_rates(rates)
+    return None
 
 
 def price_for(

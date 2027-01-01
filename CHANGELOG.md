@@ -1,3 +1,9 @@
+# 1.0.225
+
+- Select Claude Opus 5.6, Sonnet 5.6, Gemini Neon or Gemini Helium in chat and settings. Choose Minimal on Helium for quick turns. Existing routes stay unchanged.
+- Estimate Gemini costs using current standard rates. Look up dated model IDs by checking their suffixes, avoiding full price table scans.
+- Require clawagents 6.20.110 for the new request options and faster JSONL undo.
+
 # 1.0.224
 
 - Keep older messages with the correct conversation and prevent duplicate pages from double-clicks.

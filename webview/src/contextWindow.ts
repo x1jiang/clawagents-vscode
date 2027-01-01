@@ -69,6 +69,8 @@ const WINDOWS: Array<[string, number]> = [
   ["claude-haiku-4", 200_000],
   ["claude-3", 200_000],
   // Google
+  ["gemini-helium", 1_048_576],
+  ["gemini-4-neon", 1_048_576],
   ["gemini-4-hydrogen", 1_048_576],
   ["gemini-4-carbon", 1_048_576],
   ["gemini-4-argon", 1_048_576],

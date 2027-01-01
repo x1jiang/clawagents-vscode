@@ -55,6 +55,7 @@ const PRICES: Record<string, Rates> = {
   "claude-fable-5-2": withCache(8, 40, 0.2, 10),
   "claude-mythos-5-2": withCache(8, 40, 0.2, 10),
   "claude-fable-5-1": withCache(10, 50, 0.25, 12.5),
+  "claude-opus-5-6": withCache(4, 20, 0.2, 5),
   "claude-opus-5-5": withCache(4, 20, 0.2, 5),
   "claude-opus-5": withCache(5, 25, 0.5, 6.25),
   "claude-opus-4": withCache(5, 25, 0.5, 6.25),
@@ -62,6 +63,7 @@ const PRICES: Record<string, Rates> = {
   "claude-opus-4-6": withCache(5, 25, 0.5, 6.25),
   "claude-opus-4-7": withCache(5, 25, 0.5, 6.25),
   "claude-opus-4-8": withCache(5, 25, 0.5, 6.25),
+  "claude-sonnet-5-6": withCache(2, 10, 0.1, 2.5),
   "claude-sonnet-5-5": withCache(2, 10, 0.1, 2.5),
   "claude-sonnet-4": withCache(3, 15, 0.3, 3.75),
   "claude-sonnet-4-5": withCache(3, 15, 0.3, 3.75),
@@ -71,12 +73,11 @@ const PRICES: Record<string, Rates> = {
   "claude-haiku-5": withCache(0.1, 0.5, 0.01, 0.125),
   "claude-haiku-4-5": withCache(1, 5, 0.1, 1.25),
   "claude-haiku-4-5-20251001": withCache(1, 5, 0.1, 1.25),
-  // Gemini 4 Hydrogen ($1.50/$7.50, $0.075 cached) and Argon / Carbon intro pricing
-  // through 2026-11-30; the pricing page lists $4 / $20 ($0.20 cached) from
-  // 2026-12-01 for Argon / Carbon.
+  "gemini-helium": withCache(1.5, 7.5, 0.075, 1.875),
+  "gemini-4-neon": withCache(3, 15, 0.15, 3.75),
   "gemini-4-hydrogen": withCache(1.5, 7.5, 0.075, 1.875),
-  "gemini-4-carbon": withCache(2, 10, 0.1, 2.5),
-  "gemini-4-argon": withCache(2, 10, 0.1, 2.5),
+  "gemini-4-carbon": withCache(4, 20, 0.2, 5),
+  "gemini-4-argon": withCache(4, 20, 0.2, 5),
   "gemini-4": withCache(2, 10, 0.1, 2.5),
   // Meta Model API — hosted Muse. No published cache-write rate, so writes
   // are estimated at the full input rate. Contributor ids first (prefix lookup).
@@ -87,9 +88,9 @@ const PRICES: Record<string, Rates> = {
   "muse-spark-1.2": withCache(1.25, 4.25, 0.15, 1.25),
   "muse-spark-1.1": withCache(1.25, 4.25, 0.15, 1.25),
   "muse-ember-1.0": withCache(0.1, 0.5, 0.004, 0.1),
-  "gemini-3.8-flash": withCache(0.75, 3.75),
-  "gemini-3.7-flash": withCache(0.75, 3.75),
-  "gemini-3.6-flash": withCache(0.75, 3.75),
+  "gemini-3.8-flash": withCache(1.5, 7.5),
+  "gemini-3.7-flash": withCache(1.5, 7.5),
+  "gemini-3.6-flash": withCache(1.5, 7.5),
   "gemini-3.5-flash": withCache(1.5, 9),
   "gemini-3.5-flash-lite": withCache(0.3, 2.5),
   "gemini-3.1-pro-preview": withCache(2, 12),
@@ -221,18 +222,14 @@ export function normalizeModelId(modelId: string): string {
 }
 
 function lookupTable(table: Record<string, Rates>, key: string): Rates | null {
-  if (table[key]) return table[key];
-  let best: Rates | null = null;
-  let bestLen = -1;
-  for (const [prefix, rates] of Object.entries(table)) {
-    if (key.startsWith(`${prefix}-`) || key.startsWith(`${prefix}_`)) {
-      if (prefix.length > bestLen) {
-        best = rates;
-        bestLen = prefix.length;
-      }
-    }
+  // Try only complete suffix boundaries, longest first. Ignore inherited keys.
+  if (Object.prototype.hasOwnProperty.call(table, key)) return table[key];
+  for (let i = key.length - 1; i > 0; i--) {
+    if (key[i] !== "-" && key[i] !== "_") continue;
+    const prefix = key.slice(0, i);
+    if (Object.prototype.hasOwnProperty.call(table, prefix)) return table[prefix];
   }
-  return best;
+  return null;
 }
 
 function lookup(

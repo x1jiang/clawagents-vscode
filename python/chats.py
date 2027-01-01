@@ -227,7 +227,7 @@ _MODEL_ROUTE_KEYS = (
 _MODEL_ROUTE_PROVIDERS = frozenset(
     {"auto", "openai", "anthropic", "gemini", "bedrock", "ollama", "xai", "meta"}
 )
-_REASONING_EFFORTS = frozenset({"", "none", "low", "medium", "high", "xhigh", "max"})
+_REASONING_EFFORTS = frozenset({"", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
 
 
 class MantleKeyMissingError(RuntimeError):
@@ -504,6 +504,7 @@ def _model_route_notice_label(route: dict[str, Any] | None) -> str:
     model = str(clean.get("model") or "default")
     effort = str(clean.get("reasoning_effort") or "").lower()
     effort_label = {
+        "minimal": "Minimal",
         "low": "Light",
         "medium": "Medium",
         "high": "High",

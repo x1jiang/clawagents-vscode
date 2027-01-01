@@ -215,6 +215,8 @@ function modelRouteNoticeLabel(route: ModelRoute): string {
     }[route.provider] || route.provider;
   })();
   const effort = {
+    minimal: "Minimal",
+    max: "Max",
     low: "Light",
     medium: "Medium",
     high: "High",

@@ -8,8 +8,8 @@ import pricing
 @pytest.mark.parametrize(
  "provider,ids",
  [
-  ("anthropic",["claude-fable-5-2","claude-fable-5-1","claude-opus-5-5","claude-sonnet-5-5","claude-haiku-5-5","claude-opus-5","claude-sonnet-5"]),
-  ("gemini",["gemini-4-hydrogen","gemini-4-carbon","gemini-4-argon","gemini-3.8-flash"]),
+  ("anthropic",["claude-opus-5-6","claude-sonnet-5-6","claude-fable-5-2","claude-fable-5-1","claude-opus-5-5","claude-sonnet-5-5","claude-haiku-5-5","claude-opus-5","claude-sonnet-5"]),
+  ("gemini",["gemini-helium","gemini-4-neon","gemini-4-hydrogen","gemini-4-carbon","gemini-4-argon","gemini-3.8-flash"]),
   ("bedrock",["us.anthropic.claude-fable-5-2","global.anthropic.claude-fable-5-2","us.anthropic.claude-opus-5-5","us.anthropic.claude-sonnet-5-5","us.anthropic.claude-haiku-5-5","global.anthropic.claude-haiku-5-5"]),
   ("xai",["grok-4.6"]),
  ],
@@ -31,8 +31,14 @@ def test_current_direct_catalog(provider,ids):
   ("claude-haiku-5.5",(.1,.5,.01,.125)),
   ("claude-opus-5",(5,25,.5,6.25)),
   ("gemini-4-hydrogen",(1.5,7.5,.075,1.875)),
-  ("gemini-4-argon",(2,10,.1,2.5)),
-  ("gemini-4-carbon",(2,10,.1,2.5)),
+  ("gemini-4-argon",(4,20,.2,5)),
+  ("gemini-helium",(1.5,7.5,.075,1.875)),
+  ("gemini-4-neon",(3,15,.15,3.75)),
+  ("claude-opus-5-6",(4,20,.2,5)),
+  ("claude-sonnet-5-6",(2,10,.1,2.5)),
+  ("gemini-4-neon_snapshot-1",(3,15,.15,3.75)),
+  ("gemini-3.8-flash",(1.5,7.5,.15,1.875)),
+  ("gemini-4-carbon",(4,20,.2,5)),
   ("gpt-6-cyber",(20,100,2,25)),
   ("muse-wonder-1.0",(4,20,.2,4)),
   ("muse-spark-1.3",(1.25,4.25,.15,1.25)),
@@ -41,7 +47,7 @@ def test_current_direct_catalog(provider,ids):
   ("muse-spark-1.1",(1.25,4.25,.15,1.25)),
   ("muse-ember-1.0",(.1,.5,.004,.1)),
   ("grok-4.6",(2,6,.5,2)),
-  ("gemini-3.6-flash",(.75,3.75,.075,.9375)),
+  ("gemini-3.6-flash",(1.5,7.5,.15,1.875)),
  ],
 )
 def test_current_rates(model,rates):
@@ -99,3 +105,10 @@ def test_muse_ember_and_gpt6_cyber_long_context_tiers():
  # Ember over the cliff: $0.30 in / $1.50 out per 1M.
  assert abs(pricing.estimate_usd("muse-ember-1.0", prompt_tokens=300_000, completion_tokens=10_000) - 0.105) < 1e-9
  assert abs(pricing.estimate_usd("muse-ember-1.0", prompt_tokens=100_000, completion_tokens=10_000) - 0.015) < 1e-9
+
+
+def test_helium_minimal_route():
+    import chats
+    route = {"model": "gemini-helium", "provider": "gemini", "reasoning_effort": "minimal"}
+    assert chats.normalize_model_route(route) == route
+    assert "Minimal" in chats._model_route_notice_label(route)

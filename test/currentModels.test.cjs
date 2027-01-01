@@ -47,10 +47,10 @@ test("Context and price estimates use current cards",()=>{
  assert(Math.abs(pricing.estimateCostUsd("claude-sonnet-5-5",100000,10000)-.3)<1e-12);
  assert(Math.abs(pricing.estimateCostUsd("claude-haiku-5-5",100000,10000)-.015)<1e-12);
  assert(Math.abs(pricing.estimateCostUsd("claude-haiku-5-5",200000,10000)-.125)<1e-12);
- assert(Math.abs(pricing.estimateCostUsd("gemini-4-argon",100000,10000)-.3)<1e-12);
+ assert(Math.abs(pricing.estimateCostUsd("gemini-4-argon",100000,10000)-.6)<1e-12);
  assert.equal(pricing.estimateCostUsd("grok-4.6",100000,10000),.26);
  assert.equal(pricing.estimateCostUsd("gpt-5.4",300000,10000),1.725);
- assert(Math.abs(pricing.estimateCostUsd("gemini-3.6-flash",100000,10000)-.1125)<1e-12);
+ assert(Math.abs(pricing.estimateCostUsd("gemini-3.6-flash",100000,10000)-.225)<1e-12);
 });
 
 test("New Mantle vendors survive picker filtering",()=>{
@@ -88,7 +88,7 @@ test("Models added 2026-11: Gemini 4 Carbon, GPT-6 Cyber, hosted Muse", () => {
  assert.deepEqual(selection.effortOptionsForModel("gemini-4-carbon").map(o=>o.value),["low","medium","high"]);
  assert.equal(selection.compatibleEffortForModel("gemini-4-carbon","max"),"high");
  assert.equal(context.contextWindowFor("gemini-4-carbon"),1048576);
- assert(Math.abs(pricing.estimateCostUsd("gemini-4-carbon",100000,10000)-.3)<1e-12);
+ assert(Math.abs(pricing.estimateCostUsd("gemini-4-carbon",100000,10000)-.6)<1e-12);
  // Gated model: priced and sized, but not offered in the picker.
  assert(!models("openai").includes("gpt-6-cyber"));
  assert.equal(context.contextWindowFor("gpt-6-cyber"),1050000);
@@ -131,4 +131,23 @@ test("Models added 2026-11-15: Gemini 4 Hydrogen and Claude Fable / Mythos 5.2",
   assert.equal(context.contextWindowFor(id),1000000);
   assert.equal(pricing.estimateCostUsd(id,1000,1000),null);
  }
+});
+
+test("Current direct models use matching context, efforts and standard prices", () => {
+  for (const [id, provider, cost] of [
+    ["gemini-helium", "gemini", .225], ["gemini-4-neon", "gemini", .45],
+    ["claude-opus-5-6", "anthropic", .6], ["claude-sonnet-5-6", "anthropic", .3],
+  ]) {
+    assert(catalog.FALLBACK_PROVIDERS.find(p => p.id === provider).models.some(m => m.id === id));
+    assert(selection.modelSupportsEffort(id));
+    assert(!selection.modelSupportsFastMode(id, provider, ""));
+    assert.equal(context.contextWindowFor(id), provider === "gemini" ? 1048576 : 1000000);
+    for (const suffix of ["", "_snapshot-1", "-20261221"]) {
+      assert(Math.abs(pricing.estimateCostUsd(id + suffix, 100000, 10000) - cost) < 1e-12);
+    }
+  }
+  assert.equal(selection.compatibleEffortForModel("gemini-helium", "minimal"), "minimal");
+  assert.equal(selection.compatibleEffortForModel("gemini-4-neon", "minimal"), "low");
+  assert.equal(selection.compatibleEffortForModel("gemini-4-neon", "max"), "xhigh");
+  assert.equal(pricing.estimateCostUsd("constructor", 1, 1), null);
 });
